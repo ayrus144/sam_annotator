@@ -1,3 +1,5 @@
+*.jpg filter=lfs diff=lfs merge=lfs -text
+*.png filter=lfs diff=lfs merge=lfs -text
 * !text !filter !merge !diff
 1.jpg filter=lfs diff=lfs merge=lfs -text
 crosswalk.png filter=lfs diff=lfs merge=lfs -text
