@@ -1,5 +1,1 @@
-from .main_window import MainWindow
-
-__all__ = [
-    "MainWindow",
-]
+"""SAMAT v2: SAM3-based annotator tool."""
