@@ -1,15 +1,28 @@
-.vscode
-__pycache__
-*.pyc
-*.egg-info
-venv
-.idea
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
 
-example_dataset/labels
-sam2
-assets/*
+# Environments
+venv/
+.venv/
 
-# build files/folders
-build/*
-dist/*
-*.spec
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Assets
+/assets/sam3/
+/docs/
+
+# PyInstaller output
+/build/
+/dist/
+/SAMAT.spec

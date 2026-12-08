@@ -6,11 +6,52 @@ build-backend = "setuptools.build_meta"
 name = "samat"
 description = "SAM Annotation Tool"
 authors = [
-    {name = "Sergei Sergienko", email = "divelix1@gmail.com"},
+    {name = "Hari Mudragada", email = "harisurya144@gmail.com"},
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.12,<3.13"
+version = "2.0.0"
 dependencies = [
-    "PyQt5",
-    "numpy"
+    "torch==2.14.1",
+    "torchvision==0.29.1",
+    "transformers==5.24.0",
+    "tokenizers==0.23.3",
+    "safetensors==0.8.0",
+    "huggingface_hub==2.6.0",
+    "PyQt5==5.15.11",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95",
+    "pillow==13.0.0",
 ]
-version= "1.0.0"
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+    "jupyter==1.1.1",
+    "matplotlib==3.11.2",
+    "nbformat==5.11.1",
+]
+
+[tool.setuptools]
+packages = ["src", "src.core", "src.model", "src.ui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+# E/W pycodestyle, F pyflakes, I imports, N naming, B bugbear, UP pyupgrade,
+# SIM simplify, D docstrings (Google style)
+select = ["E", "W", "F", "I", "N", "B", "UP", "SIM", "D"]
+ignore = ["D105", "D107"]  # magic methods and __init__: documented on the class
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+"src/ui/*" = ["N802"]  # Qt event overrides keep their camelCase names
