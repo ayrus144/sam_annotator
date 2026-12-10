@@ -146,18 +146,30 @@ where:
              "car": {"prompts": ["car"], "det_threshold": 0.3}}}
 ```
 
-- `model`: weights folder (relative to the repository root) and the VRAM below which the CPU is used.
+- `model`: weights folder (relative to the repository root, or to the exe folder in the built app) and the VRAM below which the CPU is used. When the folder is missing or incomplete, the app asks for it at start (the dialog opens at `dir`) and remembers the choice.
 - `ignore.bottom_strip_px`: height of a bottom band that is never labelled (255 in the PNG). It becomes a list of ignore rules in the next phase.
 - `defaults`: detection score and mask probability thresholds for all classes.
 - `cleanup`: specks smaller than `min_area` px and enclosed holes smaller than `fill_holes_below` px become cleanup suggestions.
 - `classes`: per class (by name), the text prompts whose detections are united by Auto label, with optional `det_threshold`/`mask_threshold` overrides. A class left out gets its name as the prompt (underscores become spaces). Tune prompts with `scripts/sam3_prompt_tuning.ipynb`.
 
+### Building the app (PyInstaller)
+
+`samat.spec` builds a stand-alone app folder (onedir) on Windows or Linux; PyInstaller does not cross-compile, so build the Windows `.exe` on Windows and the Linux `ELF` on Linux. In the environment above:
+
+```bash
+pip install pyinstaller==6.22.3
+pyinstaller --noconfirm --clean samat.spec   # result: dist/SAMAT/ (SAMAT.exe and _internal/)
+```
+
+- The build is windowed; set `SAMAT_CONSOLE=1` before building to get a console window that shows errors.
+- `assets/configs` is bundled inside the app. The SAM3 weights are not: each user downloads them as above and selects their folder when the app asks for it at the first start (or puts them in `assets/sam3` next to the exe).
+- Ship the whole `dist/SAMAT` folder: it is about 6.5 GB (mostly the CUDA build of torch). On Linux the Qt xcb plugin needs the system library `libxkbcommon-x11`.
 
 ### Licences
 
 - **SAMAT code**: MIT (see `LICENSE`). This is a rewrite based on the original SAMAT by Sergei Sergienko (MIT, 2023), with SAM3 support and added feature support to make annotations easier and consistent.
 - **SAM3 weights**: They are under Meta's [SAM License](https://github.com/facebookresearch/sam3/blob/main/LICENSE) (gated on Hugging Face). It allows use, copying and redistribution, with conditions:
-  - a copy of the SAM License must be shipped with the weights (for example as `assets\sam3\LICENSE` next to the exe);
+  - the built app does not contain the weights: each user downloads them after accepting the license, so SAMAT does not redistribute them (a redistributor must ship a copy of the SAM License with them);
   - use must comply with trade-control and sanctions laws, and military/warfare, nuclear, espionage and weapons uses are prohibited;
   - publications that use SAM3 output must acknowledge SAM;
   - the model and its output come "as is", without warranty.
