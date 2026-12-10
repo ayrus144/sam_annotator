@@ -44,13 +44,9 @@ from transformers import (
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.sam3.modeling_sam3 import Sam3VisionEncoderOutput
 
+from ..config import model_dir_problem
+
 MODEL_ID = "facebook/sam3"
-REQUIRED_FILES = (
-    "config.json",
-    "model.safetensors",
-    "processor_config.json",
-    "tokenizer.json",
-)
 # Sam3Processor's text prompt for box-only queries (same as the HF transformers SAM3).
 EXEMPLAR_TEXT = "visual"
 # The driver reserves part of the memory, so CUDA reports less than the label:
@@ -571,14 +567,8 @@ def check_model_dir(model_dir: Path) -> None:
     Raises:
         ModelLoadError: If the folder or a required file is missing.
     """
-    if not model_dir.is_dir():
-        raise ModelLoadError(f"The SAM3 model folder was not found:\n{model_dir}")
-    missing = [name for name in REQUIRED_FILES if not (model_dir / name).is_file()]
-    if missing:
-        raise ModelLoadError(
-            f"The SAM3 model folder is incomplete (missing {', '.join(missing)}):"
-            f"\n{model_dir}"
-        )
+    if problem := model_dir_problem(model_dir):
+        raise ModelLoadError(problem)
 
 
 def choose_device(min_vram_gb: float, force: str | None = None) -> DeviceInfo:

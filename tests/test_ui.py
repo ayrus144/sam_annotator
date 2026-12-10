@@ -157,3 +157,38 @@ def test_built_app_without_console_and_unexpected_error(app, monkeypatch):
     except ValueError:
         entry.exit_on_unexpected_error(*sys.exc_info())
     assert "ValueError: boom" in shown[0] and exits == [1]
+
+
+def test_locate_model_dir(app, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QSettings
+    from PyQt5.QtWidgets import QFileDialog
+
+    from src.__main__ import MODEL_DIR_KEY, locate_model_dir
+    from src.config import MODEL_FILES
+
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
+    configured = tmp_path / "app" / "assets" / "sam3"
+    weights = tmp_path / "elsewhere" / "assets" / "sam3"
+    weights.mkdir(parents=True)
+    for name in MODEL_FILES:
+        (weights / name).write_text("")
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a))
+    picks = iter([str(tmp_path), str(tmp_path / "elsewhere"), ""])
+    starts = []
+
+    def pick_folder(parent, caption, start, *flags):
+        starts.append(start)
+        return next(picks)
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", pick_folder)
+    # First an invalid folder (a warning), then the folder above assets/sam3.
+    assert locate_model_dir(None, configured, settings) == weights
+    assert len(warnings) == 1
+    assert starts == [str(tmp_path)] * 2  # nearest existing parent of configured
+    assert settings.value(MODEL_DIR_KEY) == str(weights)
+    # Next start: the remembered folder is used without a dialog.
+    assert locate_model_dir(None, configured, settings) == weights
+    # Cancel falls back to the configured folder (the engine reports it missing).
+    settings.remove(MODEL_DIR_KEY)
+    assert locate_model_dir(None, configured, settings) == configured

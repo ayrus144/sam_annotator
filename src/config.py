@@ -16,6 +16,13 @@ from .classes import ClassSet
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_SECTIONS = {"model", "ignore", "defaults", "cleanup", "classes"}
+# Files the SAM3 weights folder must hold (the HF ``facebook/sam3`` folder).
+MODEL_FILES = (
+    "config.json",
+    "model.safetensors",
+    "processor_config.json",
+    "tokenizer.json",
+)
 
 
 class ConfigError(ValueError):
@@ -182,6 +189,26 @@ def _number(section: dict, key, default, kind=float, low=None, high=None, where=
     if (low is not None and value < low) or (high is not None and value > high):
         raise ConfigError(f"{where}{key}={value} is out of range [{low}, {high}]")
     return value
+
+
+def model_dir_problem(model_dir: Path) -> str:
+    """Check that a folder holds the SAM3 weights, without importing torch.
+
+    Args:
+        model_dir: The weights folder.
+
+    Returns:
+        A message for the user, or an empty string if the folder looks complete.
+    """
+    if not model_dir.is_dir():
+        return f"The SAM3 model folder was not found:\n{model_dir}"
+    missing = [name for name in MODEL_FILES if not (model_dir / name).is_file()]
+    if missing:
+        return (
+            f"The SAM3 model folder is incomplete (missing {', '.join(missing)}):"
+            f"\n{model_dir}"
+        )
+    return ""
 
 
 def resource_path(relative: str | Path) -> Path:

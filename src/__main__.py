@@ -21,10 +21,20 @@ from PyQt5.QtCore import QSettings, Qt
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from src.classes import ClassesError, ClassSet
-from src.config import AppConfig, ConfigError, is_frozen, load_config, resource_path
+from src.config import (
+    AppConfig,
+    ConfigError,
+    is_frozen,
+    load_config,
+    model_dir_problem,
+    resource_path,
+)
 from src.core.dataset import Dataset, DatasetError
 
 LAST_DATASET_KEY = "last_dataset"
+MODEL_DIR_KEY = "model_dir"
+# Also accepted when the user picks the folder above the weights.
+MODEL_SUBFOLDERS = (".", "sam3", "assets/sam3")
 log = logging.getLogger("src")
 
 
@@ -169,12 +179,13 @@ def start_model(window, cfg: AppConfig) -> None:
         window: The ``MainWindow``.
         cfg: Application settings.
     """
+    model_dir = locate_model_dir(window, cfg.model_dir, QSettings("SAMAT", "SAMAT"))
     try:
         from src.model.sam3_engine import Sam3Engine
         from src.model.worker import ModelWorker
 
         engine = Sam3Engine(
-            cfg.model_dir,
+            model_dir,
             cfg.min_vram_gb,
             force_device=os.environ.get("SAMAT_DEVICE") or None,
         )
@@ -182,6 +193,78 @@ def start_model(window, cfg: AppConfig) -> None:
     except Exception as exc:  # a broken install
         log.exception("The model runtime could not be started")
         window.set_model_unavailable(f"The model runtime could not be started:\n{exc}")
+
+
+def locate_model_dir(parent, configured: Path, settings: QSettings) -> Path:
+    """Find the SAM3 weights folder, asking the user when it is not where expected.
+
+    The weights ship separately from the app. The configured folder
+    (``annotator.json`` ``model.dir``) is tried first, then the folder chosen on
+    an earlier start. Otherwise a folder dialog opens at the configured folder
+    until a complete folder is chosen or the user cancels.
+
+    Args:
+        parent: Parent widget of the dialogs.
+        configured: The folder from ``annotator.json``.
+        settings: Remembers the chosen folder.
+
+    Returns:
+        The folder to load the weights from. On cancel: ``configured``, so the
+        engine reports what is missing and the app runs without the model.
+    """
+    remembered = settings.value(MODEL_DIR_KEY, "", type=str)
+    candidates = [configured, Path(remembered)] if remembered else [configured]
+    for folder in candidates:
+        if not model_dir_problem(folder):
+            return folder
+
+    while True:
+        chosen = QFileDialog.getExistingDirectory(
+            parent,
+            "Locate the SAM3 model folder (assets/sam3)",
+            str(nearest_existing(configured)),
+            QFileDialog.ShowDirsOnly,
+        )
+        if not chosen:
+            return configured
+        found = find_model_dir(Path(chosen))
+        if found is None:
+            QMessageBox.warning(
+                parent, "Not a SAM3 model folder", model_dir_problem(Path(chosen))
+            )
+            continue
+        settings.setValue(MODEL_DIR_KEY, str(found))
+        return found
+
+
+def find_model_dir(chosen: Path) -> Path | None:
+    """Return the complete weights folder at or just below ``chosen``, if any.
+
+    Args:
+        chosen: The folder the user picked.
+
+    Returns:
+        The weights folder, or None.
+    """
+    for sub in MODEL_SUBFOLDERS:
+        folder = (chosen / sub).resolve()
+        if not model_dir_problem(folder):
+            return folder
+    return None
+
+
+def nearest_existing(path: Path) -> Path:
+    """Return ``path`` or its closest existing parent (a dialog's start folder).
+
+    Args:
+        path: A folder that may not exist.
+
+    Returns:
+        An existing folder.
+    """
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
 
 
 if __name__ == "__main__":
