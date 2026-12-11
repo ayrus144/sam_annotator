@@ -38,6 +38,8 @@ def test_config_loads_and_falls_back():
     cfg = load_config(CLASSES)
     assert set(cfg.classes) == set(CLASSES.names)
     assert cfg.strip_px == 135
+    assert cfg.auto_resolve_below == 50
+    assert parse_config({}, CLASSES).auto_resolve_below == 50  # default
     raw = {"classes": {"pole": {"prompts": ["post"], "det_threshold": 0.3}}}
     cfg = parse_config(raw, CLASSES)
     assert cfg.classes["pole"].det_threshold == 0.3
@@ -54,6 +56,7 @@ def test_config_loads_and_falls_back():
         {"classes": {"pole": {"prompts": []}}},
         {"defaults": {"det_threshold": 1.5}},
         {"ignore": {"bottom_strip_px": 1.5}},
+        {"conflicts": {"auto_resolve_below": -1}},
         {"bogus": {}},
     ],
 )
@@ -101,6 +104,27 @@ def test_layers_strip_conflicts_compose():
     assert out.dtype == np.uint8 and set(np.unique(out)) == {0, 1, 2, 255}
     assert (out[15:] == 255).all()
     assert layers.op_ids(2) == [2]
+
+
+def test_resolve_small_conflicts_goes_to_largest_local_piece():
+    layers = LabelLayers(40, 60, [1, 2, 3], strip_px=0)
+    one, two, three = (np.zeros((40, 60), bool) for _ in range(3))
+    one[0:20, 0:30] = True  # 600 px piece
+    two[18:22, 28:32] = True  # 16 px piece: its 4 px overlap goes to class 1
+    one[35:38, 45:52] = True  # 21 px piece of class 1 ...
+    three[30:40, 50:60] = True  # ... inside class 3's 112 px piece: goes to 3
+    three[35:38, 45:52] = True
+    one[0:10, 40:50] = True  # a 100 px conflict: above the limit, stays
+    two[0:10, 40:50] = True
+    for class_id, mask in ((1, one), (2, two), (3, three)):
+        layers.add(class_id, mask, 1)
+    assert layers.resolve_small_conflicts(0) == 0  # off
+    assert layers.conflict_blobs()[1] == 3
+    assert layers.resolve_small_conflicts(50) == 2
+    assert layers.mask(1)[19, 29] and not layers.mask(2)[19, 29]
+    assert layers.mask(3)[36, 46] and not layers.mask(1)[35:38, 45:52].any()
+    assert layers.mask(2)[18, 31]  # outside the conflict: untouched
+    assert layers.conflict_blobs()[1] == 1  # only the 100 px conflict is left
 
 
 # ---------------------------------------------------------------------- cleanup

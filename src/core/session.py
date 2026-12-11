@@ -188,11 +188,21 @@ class ImageSession:
         }
 
     # ------------------------------------------------------------------ edits
-    def auto_label(self, masks: dict[str, np.ndarray]) -> None:
+    def auto_label(
+        self, masks: dict[str, np.ndarray], auto_resolve_below: int = 0
+    ) -> int:
         """Replace the layers of the given classes with their masks, as one op.
+
+        Conflict slivers smaller than ``auto_resolve_below`` are then resolved
+        (see ``LabelLayers.resolve_small_conflicts``); their number is stored in
+        the op as ``resolved_slivers``.
 
         Args:
             masks: H x W bool mask by class name.
+            auto_resolve_below: Size limit of the slivers to resolve (0 = none).
+
+        Returns:
+            Number of slivers resolved.
 
         Raises:
             SessionError: If a completion review is open.
@@ -202,7 +212,10 @@ class ImageSession:
         op = self.ops.append(ALL_LABELS, "auto_label", variant="objects", labels=found)
         for name, mask in masks.items():
             self.layers.replace(self.classes.by_name(name).id, mask, op.seq)
+        resolved = self.layers.resolve_small_conflicts(auto_resolve_below)
+        op.data["resolved_slivers"] = resolved
         self._touch()
+        return resolved
 
     def conflicts(self) -> tuple[np.ndarray, int]:
         """Conflict areas: ``(int32 label image, number of areas)``."""

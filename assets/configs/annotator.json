@@ -3,6 +3,7 @@
   "ignore": {"bottom_strip_px": 135},
   "defaults": {"det_threshold": 0.4, "mask_threshold": 0.5},
   "cleanup": {"min_area": 200, "fill_holes_below": 200},
+  "conflicts": {"auto_resolve_below": 50},
   "classes": {
     "road": {"prompts": ["road", "forest path"]},
     "bareground_rock": {"prompts": ["rock", "moss"]},

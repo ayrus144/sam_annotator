@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+import cv2
 import numpy as np
 
 from ..classes import IGNORE_VALUE
-from .masks import components
+from .masks import component_sizes, components
 
 ARRAY_PREFIX = "layer__"
 
@@ -141,6 +142,48 @@ class LabelLayers:
         removed = int(np.count_nonzero(mask & (layer > 0)))
         layer[mask] = 0
         return removed
+
+    def resolve_small_conflicts(self, max_area: int) -> int:
+        """Give each small conflict area to the class with the largest piece there.
+
+        For every class in a conflict area, the size of its largest connected
+        piece overlapping the area is measured; the class with the biggest one
+        keeps the area (on a tie, the lower class id) and keeps its provenance.
+        The other classes lose the area. Auto label leaves many such slivers
+        where neighbouring objects meet.
+
+        Args:
+            max_area: Areas with fewer pixels than this are resolved; 0 or less
+                resolves nothing.
+
+        Returns:
+            Number of conflict areas resolved.
+        """
+        if max_area <= 0:
+            return 0
+        count, blob_labels, stats, _ = cv2.connectedComponentsWithStats(
+            self.conflict_mask().astype(np.uint8), connectivity=8, ltype=cv2.CV_32S
+        )
+        small = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] < max_area]
+        pieces: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for blob_id in small:
+            x, y, width, height = stats[blob_id, :4]
+            window = np.s_[y : y + height, x : x + width]
+            blob = blob_labels[window] == blob_id
+            sizes = {}
+            for class_id in sorted(self.maps):
+                if not self.maps[class_id][window][blob].any():
+                    continue
+                if class_id not in pieces:
+                    pieces[class_id] = component_sizes(self.mask(class_id))
+                labels, areas = pieces[class_id]
+                touching = labels[window][blob]
+                sizes[class_id] = int(areas[touching[touching > 0]].max())
+            winner = max(sizes, key=lambda class_id: (sizes[class_id], -class_id))
+            for class_id in sizes:
+                if class_id != winner:
+                    self.maps[class_id][window][blob] = 0
+        return len(small)
 
     def replace(self, class_id: int, mask: np.ndarray, op_seq: int) -> None:
         """Set a layer to exactly ``mask`` (minus the strip), owned by ``op_seq``."""

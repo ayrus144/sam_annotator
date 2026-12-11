@@ -41,6 +41,22 @@ def components(mask: np.ndarray) -> tuple[np.ndarray, int]:
     return labels, count - 1
 
 
+def component_sizes(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Label the 8-connected components of a mask and measure them.
+
+    Args:
+        mask: H x W bool mask.
+
+    Returns:
+        ``(labels, areas)``: an int32 label image (0 = background) and the pixel
+        count of each label (``areas[0]`` is the background).
+    """
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8), connectivity=8, ltype=cv2.CV_32S
+    )
+    return labels, stats[:, cv2.CC_STAT_AREA]
+
+
 def objects_mask(instances: np.ndarray | None, shape: tuple[int, int]) -> np.ndarray:
     """Objects variant: the union of thresholded instance masks.
 

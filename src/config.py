@@ -15,7 +15,7 @@ from pathlib import Path
 from .classes import ClassSet
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_SECTIONS = {"model", "ignore", "defaults", "cleanup", "classes"}
+CONFIG_SECTIONS = {"model", "ignore", "defaults", "cleanup", "conflicts", "classes"}
 # Files the SAM3 weights folder must hold (the HF ``facebook/sam3`` folder).
 MODEL_FILES = (
     "config.json",
@@ -58,6 +58,8 @@ class AppConfig:
         mask_threshold: Default mask probability threshold.
         min_area: Components smaller than this are cleanup suggestions.
         fill_holes_below: Enclosed unlabelled holes smaller than this are filled.
+        auto_resolve_below: After Auto label, conflict areas smaller than this go
+            to the class with the largest adjoining piece (0 = off).
         classes: Per-class settings keyed by class name.
     """
 
@@ -68,6 +70,7 @@ class AppConfig:
     mask_threshold: float
     min_area: int
     fill_holes_below: int
+    auto_resolve_below: int
     classes: dict[str, ClassConfig] = field(default_factory=dict)
 
 
@@ -129,6 +132,9 @@ def parse_config(raw: dict, classes: ClassSet) -> AppConfig:
         mask_threshold=mask_threshold,
         min_area=_count(cleanup, "min_area", 200, "cleanup."),
         fill_holes_below=_count(cleanup, "fill_holes_below", 200, "cleanup."),
+        auto_resolve_below=_count(
+            sections["conflicts"], "auto_resolve_below", 50, "conflicts."
+        ),
         classes=_parse_classes(
             sections["classes"], classes, det_threshold, mask_threshold
         ),
