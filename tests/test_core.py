@@ -254,6 +254,22 @@ def test_session_flow_and_restart(dataset):
     assert [o["type"] for o in rec["ops"]][-1] == "cleanup"
     assert rec["labels"]["road"]["ops"][0] == 1
 
+    # overview piece actions
+    sky_id, road_id, snow_id = (CLASSES.by_name(n).id for n in ("sky", "road", "snow"))
+    piece = s2.layers.mask(sky_id)
+    s2.relabel_component(piece, sky_id, snow_id)
+    assert not s2.layers.mask(sky_id).any() and s2.layers.mask(snow_id)[10, 10]
+    relabel = s2.ops.ops[-1]
+    assert relabel.type == "relabel" and relabel.data["from_label"] == "sky"
+    assert s2.layers.maps[snow_id][10, 10] == relabel.seq
+    with pytest.raises(ValueError):
+        s2.relabel_component(piece, snow_id, snow_id)
+    s2.discard_component(s2.layers.mask(snow_id), snow_id)
+    assert not s2.layers.mask(snow_id).any() and s2.ops.ops[-1].type == "discard"
+    labels = s2._record()["labels"]
+    assert relabel.seq in labels["sky"]["ops"] and relabel.seq in labels["snow"]["ops"]
+    assert s2.layers.mask(road_id).any()  # other classes untouched
+
     # editing again -> in progress
     s2.set_incomplete("pole", True)
     s2.save()

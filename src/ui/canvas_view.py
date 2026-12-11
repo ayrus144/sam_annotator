@@ -1,8 +1,10 @@
 """Zoomable canvas (from the old graphics_view.py).
 
-Wheel zooms at the cursor; middle-drag, or right-drag past 5 px, pans. A right
-click without movement asks for a context menu instead. Arrow keys never scroll
-the view (they are left to the window, for variant cycling in edit mode).
+Wheel zooms at the cursor. Left-drag past 5 px, middle-drag and the scroll bars
+(shown when zoomed in) pan. A right click without movement asks for a context
+menu; a right drag is reserved for drawing a box (edit mode, Phase 3) and opens
+no menu. Arrow keys never scroll the view (they are left to the window, for
+variant cycling in edit mode).
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ class CanvasView(QGraphicsView):
     """The image view; reports clicks in image pixel coordinates.
 
     Signals:
-        clicked(QPointF): Left click without dragging.
+        clicked(QPointF): Left click without dragging (a left drag pans).
         double_clicked(QPointF): Left double click.
         context_requested(QPointF, QPoint): Right click without dragging, with
             the scene position and the global screen position.
@@ -50,8 +52,8 @@ class CanvasView(QGraphicsView):
         self.setScene(self.canvas)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.setBackgroundBrush(QBrush(BACKGROUND))
         self.setFrameShape(QFrame.NoFrame)
         self.setRenderHint(QPainter.SmoothPixmapTransform, False)
@@ -62,6 +64,7 @@ class CanvasView(QGraphicsView):
         self._press_pos = QPoint()
         self._last_pos = QPoint()
         self._panning = False
+        self._dragged = False
 
     # ------------------------------------------------------------------ zoom
     def fit(self) -> None:
@@ -97,15 +100,17 @@ class CanvasView(QGraphicsView):
         """Remember the press; the middle button starts panning at once."""
         self._press_button = event.button()
         self._press_pos = self._last_pos = event.pos()
+        self._dragged = False
         self._panning = event.button() == Qt.MiddleButton
         if self._panning:
             self.setCursor(Qt.ClosedHandCursor)
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        """Pan; a right drag becomes a pan once it passes the threshold."""
-        right_drag = self._press_button == Qt.RightButton and not self._panning
-        if right_drag and self._moved_since_press(event.pos()):
+        """Pan; a left drag becomes a pan once it passes the threshold."""
+        if self._press_button != Qt.NoButton and self._moved_since_press(event.pos()):
+            self._dragged = True
+        if self._press_button == Qt.LeftButton and self._dragged and not self._panning:
             self._panning = True
             self.setCursor(Qt.ClosedHandCursor)
         if self._panning:
@@ -114,17 +119,18 @@ class CanvasView(QGraphicsView):
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """Emit ``clicked`` or ``context_requested`` for presses that did not pan."""
-        button, was_panning = self._press_button, self._panning
-        self._press_button, self._panning = Qt.NoButton, False
+        """Emit ``clicked`` or ``context_requested`` for presses that did not drag."""
+        button = self._press_button
+        dragged = self._dragged or self._moved_since_press(event.pos())
+        self._press_button, self._panning, self._dragged = Qt.NoButton, False, False
         self.unsetCursor()
         event.accept()
-        if event.button() != button:
+        if event.button() != button or dragged:
             return
         scene_pos = self.mapToScene(event.pos())
-        if button == Qt.RightButton and not was_panning:
+        if button == Qt.RightButton:
             self.context_requested.emit(scene_pos, event.globalPos())
-        elif button == Qt.LeftButton and not self._moved_since_press(event.pos()):
+        elif button == Qt.LeftButton:
             self.clicked.emit(scene_pos)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -142,7 +148,7 @@ class CanvasView(QGraphicsView):
         return (pos - self._press_pos).manhattanLength() > PAN_THRESHOLD_PX
 
     def _pan_by(self, delta: QPoint) -> None:
-        """Scroll by ``delta`` screen pixels (scroll bars are hidden but active)."""
+        """Scroll by ``delta`` screen pixels."""
         self.setTransformationAnchor(QGraphicsView.NoAnchor)
         horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
         horizontal.setValue(horizontal.value() - delta.x())

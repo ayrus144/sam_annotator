@@ -21,7 +21,8 @@ class Op:
     Attributes:
         seq: 1-based position in the log; the provenance value of its pixels.
         label: Class name, or ``ALL_LABELS`` for ops touching several classes.
-        type: auto_label | text | track | exemplar | point | resolve | cleanup.
+        type: auto_label | text | track | exemplar | point | resolve |
+            relabel | discard | cleanup.
         data: Type-specific fields, stored flat next to the above in JSON.
     """
 

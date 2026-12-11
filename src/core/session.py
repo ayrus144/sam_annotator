@@ -250,6 +250,56 @@ class ImageSession:
             winner_layer[blob & (winner_layer > 0)] = op.seq
         self._touch()
 
+    def relabel_component(self, mask: np.ndarray, from_id: int, to_id: int) -> None:
+        """Move a piece of one class to another class (a ``relabel`` op).
+
+        Args:
+            mask: H x W bool mask of the piece.
+            from_id: Class that loses the pixels.
+            to_id: Class that gains them.
+
+        Raises:
+            SessionError: If a completion review is open.
+            ValueError: If both classes are the same.
+        """
+        self._check_not_reviewing()
+        if from_id == to_id:
+            raise ValueError("The piece already has this class")
+        piece = mask & self.layers.mask(from_id)
+        x, y = representative_point(piece)
+        op = self.ops.append(
+            self.classes.by_id(to_id).name,
+            "relabel",
+            from_label=self.classes.by_id(from_id).name,
+            point=[x, y],
+            area_px=int(np.count_nonzero(piece)),
+        )
+        self.layers.remove(from_id, piece)
+        self.layers.add(to_id, piece, op.seq)
+        self._touch()
+
+    def discard_component(self, mask: np.ndarray, class_id: int) -> None:
+        """Remove a piece from a class (a ``discard`` op).
+
+        Args:
+            mask: H x W bool mask of the piece.
+            class_id: Class that loses the pixels.
+
+        Raises:
+            SessionError: If a completion review is open.
+        """
+        self._check_not_reviewing()
+        piece = mask & self.layers.mask(class_id)
+        x, y = representative_point(piece)
+        self.ops.append(
+            self.classes.by_id(class_id).name,
+            "discard",
+            point=[x, y],
+            area_px=int(np.count_nonzero(piece)),
+        )
+        self.layers.remove(class_id, piece)
+        self._touch()
+
     def set_incomplete(self, name: str, flag: bool) -> None:
         """Mark or unmark a class as incompletely labelled.
 
@@ -434,6 +484,4 @@ def _op_touches(op: Op, name: str) -> bool:
         return name in op.data.get("labels", [])
     if op.type == "resolve":
         return op.data.get("winner") == name or name in op.data.get("losers", [])
-    if op.type == "cleanup":
-        return op.data.get("from_label") == name
-    return False
+    return op.data.get("from_label") == name  # cleanup reassign, relabel

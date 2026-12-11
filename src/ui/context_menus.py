@@ -32,6 +32,27 @@ def conflict_menu(parent: QWidget, involved: list[ClassDef]) -> QMenu:
     return menu
 
 
+def component_menu(parent: QWidget, owner: ClassDef, area: int) -> QMenu:
+    """Menu for one piece (connected component) of a class in overview mode.
+
+    Args:
+        parent: Parent widget.
+        owner: The class the piece belongs to.
+        area: Size of the piece in pixels.
+
+    Returns:
+        The menu; actions have data ``("piece", "change" | "discard")``.
+    """
+    menu = QMenu(parent)
+    menu.addAction(swatch(owner.color), f"{owner.name} piece ({area} px)").setEnabled(
+        False
+    )
+    menu.addSeparator()
+    menu.addAction("Change class...").setData(("piece", "change"))
+    menu.addAction("Discard").setData(("piece", "discard"))
+    return menu
+
+
 def cleanup_menu(
     parent: QWidget, item: CleanupItem, source: ClassDef | None, target: ClassDef | None
 ) -> QMenu:

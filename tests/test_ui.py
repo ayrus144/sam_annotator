@@ -57,13 +57,18 @@ def test_full_flow_without_model(window, monkeypatch):
     road[600:, :] = True
     snow = np.zeros((h, wd), bool)
     snow[550:650, 100:400] = True  # overlaps road
-    snow[800:806, 1000:1006] = True  # speck inside road (also a conflict)
+    snow[800:808, 1000:1008] = True  # 64 px speck inside road: a manual conflict
+    snow[900:903, 1500:1503] = True  # 9 px sliver: auto-resolved to road
     w._on_result(
         "auto_label",
         w._gen,
         {"key": "000001", "masks": {"road": road, "snow": snow}, "seconds": 0.1},
     )
     assert w._conflicts()[1] == 2
+    layers = w.session.layers
+    assert layers.mask(1)[901, 1501] and not layers.mask(7)[901, 1501]
+    assert w.session.ops.ops[-1].data["resolved_slivers"] == 1
+    assert "1 small conflict resolved" in w.statusBar().currentMessage()
     assert not w.complete_btn.isEnabled() and "2 conflicts" in w.conflict_hint.text()
 
     _pick(monkeypatch, lambda acts: next(a for a in acts if a.data()[1] == "road"))
@@ -192,3 +197,132 @@ def test_locate_model_dir(app, tmp_path, monkeypatch):
     # Cancel falls back to the configured folder (the engine reports it missing).
     settings.remove(MODEL_DIR_KEY)
     assert locate_model_dir(None, configured, settings) == configured
+
+
+def test_overview_piece_actions_and_view(window, monkeypatch):
+    from PyQt5.QtGui import qAlpha
+
+    from src.ui.main_window import PANEL_WIDTH, _breakable
+
+    w = window
+    h, wd = w.session.shape
+    road, snow = np.zeros((h, wd), bool), np.zeros((h, wd), bool)
+    road[600:700, :] = True
+    snow[100:200, 100:200] = True
+    w._on_result(
+        "auto_label",
+        w._gen,
+        {"key": "000001", "masks": {"road": road, "snow": snow}, "seconds": 0.1},
+    )
+    road_id, snow_id = w.classes.by_name("road").id, w.classes.by_name("snow").id
+
+    # right-click a piece -> Discard
+    _pick(monkeypatch, lambda acts: next(a for a in acts if a.data()[1] == "discard"))
+    w._on_context(QPointF(150, 150), QPoint())
+    assert not w.session.layers.mask(snow_id).any()
+    assert w.session.ops.ops[-1].type == "discard"
+
+    # right-click a piece -> Change class..., Esc cancels
+    _pick(monkeypatch, lambda acts: next(a for a in acts if a.data()[1] == "change"))
+    w._on_context(QPointF(50, 650), QPoint())
+    assert w.mode == Mode.RELABEL and w.pages.currentIndex() == Mode.RELABEL.value
+    assert "road" in w.relabel_title.text()
+    w._on_escape()
+    assert w.mode == Mode.OVERVIEW and w.session.layers.mask(road_id)[650, 50]
+
+    # Change class... -> a class (number key or list click) moves the piece
+    w._on_context(QPointF(50, 650), QPoint())
+    w.choose_class(snow_id)
+    assert w.mode == Mode.OVERVIEW
+    assert w.session.layers.mask(snow_id)[650, 50]
+    assert not w.session.layers.mask(road_id).any()
+    assert w.session.ops.ops[-1].type == "relabel"
+
+    # edit mode shows only the edited class
+    table = w.renderer.color_table(road_id)
+    assert qAlpha(table[snow_id]) == 0 and qAlpha(table[road_id]) > 0
+
+    # Ctrl+H / Show labels hides the overlay
+    w.labels_btn.toggle()
+    assert not w.view.canvas.overlay_item.isVisible()
+    w.labels_btn.toggle()
+    assert w.view.canvas.overlay_item.isVisible()
+
+    # long file names wrap instead of widening the panel
+    w.image_title.setText(_breakable("x" * 120))
+    assert w.image_title.minimumSizeHint().width() < PANEL_WIDTH
+
+
+def test_left_drag_pans_without_click(window):
+    from PyQt5.QtCore import QEvent, Qt
+    from PyQt5.QtGui import QMouseEvent
+
+    def send(kind, x, button, buttons):
+        event = QMouseEvent(kind, QPointF(x, 200), button, buttons, Qt.NoModifier)
+        QApplication.sendEvent(w.view.viewport(), event)
+
+    def left_drag(to_x):
+        send(QEvent.MouseButtonPress, 200, Qt.LeftButton, Qt.LeftButton)
+        send(QEvent.MouseMove, to_x, Qt.NoButton, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, to_x, Qt.LeftButton, Qt.NoButton)
+
+    w = window
+    w.show()
+    w.view.fit()  # the first fit ran before the window had its size
+    w.view.scale(8, 8)
+    w.view.centerOn(960, 540)
+    QApplication.processEvents()  # lays out the scroll bars
+    clicks = []
+    w.view.clicked.connect(clicks.append)
+    bar = w.view.horizontalScrollBar()
+    assert bar.isVisible() and bar.maximum() > 0  # scroll bars when zoomed in
+    before = bar.value()
+    left_drag(140)
+    assert bar.value() == before + 60 and not clicks
+    left_drag(202)  # within the click threshold: a click, no pan
+    assert bar.value() == before + 60 and len(clicks) == 1
+
+
+def test_loading_dialog_follows_the_worker(window):
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import QObject, pyqtSignal
+
+    class FakeWorker(QObject):
+        loaded = pyqtSignal(object)
+        load_failed = pyqtSignal(str)
+        result = pyqtSignal(str, int, object)
+        failed = pyqtSignal(str, int, str)
+        busy = pyqtSignal(bool, str)
+        notice = pyqtSignal(str)
+        progress = pyqtSignal(str)
+
+        def start(self):
+            pass
+
+        def submit(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    w = window
+    w.attach_worker(FakeWorker())
+    assert w.loading_dialog is not None
+    w.worker.progress.emit("Importing PyTorch...")
+    assert w.loading_dialog.labelText() == "Importing PyTorch..."
+    w.worker.load_failed.emit("no torch")
+    assert w.loading_dialog is None and not w.model_ready
+
+    w.attach_worker(FakeWorker())
+    info = SimpleNamespace(
+        device="cpu",
+        dtype="float32",
+        name="",
+        note="",
+        timings={},
+        model_id="m",
+        transformers="t",
+    )
+    w.worker.loaded.emit(info)
+    assert w.loading_dialog is None and w.model_ready and w.auto_btn.isEnabled()

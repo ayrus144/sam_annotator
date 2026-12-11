@@ -26,10 +26,12 @@ from ..classes import ClassSet
 from ..config import AppConfig, resource_path
 from ..core.dataset import Dataset
 from ..core.io import Metadata, ensure_classes_copy
+from ..core.masks import component_at
 from ..core.session import CleanupLimits, ImageSession, SessionError
 from .canvas_view import CanvasView
 from .class_panel import ClassPanel
-from .context_menus import cleanup_menu, conflict_menu
+from .context_menus import cleanup_menu, component_menu, conflict_menu
+from .help_dialog import show_help
 from .overlay_layer import OverlayRenderer, rgb_qimage
 
 PANEL_WIDTH = 300
@@ -43,17 +45,20 @@ MESSAGE_MS = 8000
 NOTE_MS = 15000
 # Help texts break lines explicitly: wrapped labels get clipped in the stacked pages.
 OVERVIEW_HELP = (
-    "Hatched areas are in more than\none class: right-click one to\n"
-    "choose its class.\n\nClick a class in the list (or\npress its number) to edit it."
+    "Right-click a hatched area to\nchoose its class, or a label\n"
+    "piece to change or discard it.\nClick a class (or press its\n"
+    "number) to edit it. More: F1."
 )
 EDIT_HELP = (
-    "Other labels are dimmed.\nPrompting tools (points, box, text)\n"
+    "Other labels are hidden.\nPrompting tools (points, box, text)\n"
     "arrive in the next phase."
 )
 REVIEW_HELP = (
     "Outlines: green = add,\nred = remove, white = accepted,\ndark = rejected.\n"
     "Right-click an outlined area to\naccept or reject it."
 )
+RELABEL_HELP = "Click the new class in the list\nor press its number.\nEsc cancels."
+ZERO_WIDTH_SPACE = "\u200b"
 
 
 class Mode(Enum):
@@ -62,6 +67,7 @@ class Mode(Enum):
     OVERVIEW = 0
     EDIT = 1
     REVIEW = 2
+    RELABEL = 3  # choosing the new class of a piece (overview "Change class")
 
 
 class MainWindow(QMainWindow):
@@ -101,6 +107,7 @@ class MainWindow(QMainWindow):
         self._auto_pending: str | None = None
         self._blobs: tuple[np.ndarray, int] | None = None
         self._review_cursor = -1
+        self._relabel: tuple[int, np.ndarray] | None = None  # (class id, piece)
         self.loading_dialog: QProgressDialog | None = None
 
         self.setWindowTitle(f"SAMAT - {dataset.root.name}")
@@ -123,20 +130,31 @@ class MainWindow(QMainWindow):
             self._build_overview_page(),
             self._build_edit_page(),
             self._build_review_page(),
+            self._build_relabel_page(),
         ):
             self.pages.addWidget(_widget(layout))
         self.class_panel = ClassPanel(self.classes)
-        self.class_panel.class_activated.connect(self.enter_edit)
+        self.class_panel.class_activated.connect(self.choose_class)
 
         self.image_title = QLabel()
         self.image_title.setFont(self.title_font)
+        self.image_title.setWordWrap(True)  # long names: see _breakable
+        self.image_counter = QLabel()
         self.status_text = QLabel()
+        self.labels_btn = QPushButton("Show labels (Ctrl+H)")
+        self.labels_btn.setCheckable(True)
+        self.labels_btn.setChecked(True)
+        self.labels_btn.setToolTip("Hide the labels to see the original image")
+        self.labels_btn.toggled.connect(self.view.canvas.set_overlay_visible)
         side = QVBoxLayout()
         side.addWidget(self.image_title)
+        side.addWidget(self.image_counter)
         side.addWidget(self.status_text)
         side.addLayout(self._build_navigation())
+        side.addWidget(_button("Help (F1)", self.show_help, "Mouse and keyboard"))
         side.addSpacing(8)
         side.addWidget(self.pages)
+        side.addWidget(self.labels_btn)
         side.addWidget(QLabel("Classes"))
         side.addWidget(self.class_panel, stretch=1)
         panel = _widget(side)
@@ -204,6 +222,17 @@ class MainWindow(QMainWindow):
             _button("Cancel", self.cancel_review),
         )
 
+    def _build_relabel_page(self) -> QLayout:
+        """Change class of a piece: title, hint and Cancel."""
+        self.relabel_title = QLabel()
+        self.relabel_title.setFont(self.title_font)
+        self.relabel_title.setWordWrap(True)
+        return _column(
+            self.relabel_title,
+            _hint(RELABEL_HELP),
+            _button("Cancel", self.cancel_relabel, "Esc"),
+        )
+
     def _build_status_bar(self) -> None:
         """Busy indicator and model/device label."""
         self.device_label = QLabel("SAM3: loading...")
@@ -222,11 +251,13 @@ class MainWindow(QMainWindow):
             ([QKeySequence.Save], self.save),
             ([Qt.Key_Space], self.view.fit),
             ([Qt.Key_N], self.show_next_item),
+            ([Qt.Key_F1], self.show_help),
+            ([Qt.CTRL + Qt.Key_H], self.labels_btn.toggle),
         ]
         for c in self.classes:
             if c.shortcut:
                 key = getattr(Qt, f"Key_{c.shortcut}")
-                bindings.append(([key], lambda cid=c.id: self.enter_edit(cid)))
+                bindings.append(([key], lambda cid=c.id: self.choose_class(cid)))
         for keys, action in bindings:
             for key in keys:
                 shortcut = QShortcut(QKeySequence(key), self)
@@ -255,7 +286,7 @@ class MainWindow(QMainWindow):
         self.session = ImageSession.open(
             self.dataset, self.metadata, self.classes, stem, self.cfg.strip_px
         )
-        self.mode, self.edit_cid = Mode.OVERVIEW, None
+        self.mode, self.edit_cid, self._relabel = Mode.OVERVIEW, None, None
         self._blobs = None
         self.view.canvas.set_image(rgb_qimage(self.session.rgb))
         self.view.fit()
@@ -461,17 +492,36 @@ class MainWindow(QMainWindow):
         )
         if not is_current or self.mode == Mode.REVIEW:
             return
-        self.session.auto_label(payload["masks"])
-        self._blobs = None
-        self.statusBar().showMessage(
-            f"Auto label finished in {payload['seconds']:.1f} s", MESSAGE_MS
+        if self.mode == Mode.RELABEL:  # the chosen piece no longer exists
+            self.mode, self._relabel = Mode.OVERVIEW, None
+        resolved = self.session.auto_label(
+            payload["masks"], self.cfg.auto_resolve_below
         )
+        self._blobs = None
+        message = f"Auto label finished in {payload['seconds']:.1f} s"
+        if resolved:
+            message += f"; {resolved} small {_plural(resolved, 'conflict')} resolved"
+        self.statusBar().showMessage(message, MESSAGE_MS)
         self._refresh()
 
     # ================================================================== modes
+    def choose_class(self, class_id: int) -> None:
+        """A class was clicked in the list or its number key pressed.
+
+        While changing the class of a piece it becomes the piece's new class;
+        otherwise the class is edited.
+
+        Args:
+            class_id: The chosen class.
+        """
+        if self.mode == Mode.RELABEL:
+            self.finish_relabel(class_id)
+        else:
+            self.enter_edit(class_id)
+
     def enter_edit(self, class_id: int) -> None:
-        """Edit one class (not during the review)."""
-        if self.session is None or self.mode == Mode.REVIEW:
+        """Edit one class (not during the review or a class change)."""
+        if self.session is None or self.mode in (Mode.REVIEW, Mode.RELABEL):
             return
         self.mode, self.edit_cid = Mode.EDIT, class_id
         self._refresh()
@@ -483,8 +533,40 @@ class MainWindow(QMainWindow):
         self.mode, self.edit_cid = Mode.OVERVIEW, None
         self._refresh()
 
+    def start_relabel(self, class_id: int, piece: np.ndarray) -> None:
+        """Outline a piece and wait for its new class (``choose_class``).
+
+        Args:
+            class_id: The piece's current class.
+            piece: H x W bool mask of the piece.
+        """
+        self.mode, self._relabel = Mode.RELABEL, (class_id, piece)
+        self._refresh()
+
+    def finish_relabel(self, new_class_id: int) -> None:
+        """Move the outlined piece to ``new_class_id`` (same class: cancel)."""
+        if self.mode != Mode.RELABEL:
+            return
+        class_id, piece = self._relabel
+        if new_class_id != class_id:
+            self.session.relabel_component(piece, class_id, new_class_id)
+            self._blobs = None
+        self.cancel_relabel()
+
+    def cancel_relabel(self) -> None:
+        """Back to the overview without changing the piece."""
+        if self.mode != Mode.RELABEL:
+            return
+        self.mode, self._relabel = Mode.OVERVIEW, None
+        self._refresh()
+
+    def show_help(self) -> None:
+        """Show every gesture and shortcut."""
+        show_help(self)
+
     def _on_escape(self) -> None:
-        """Esc: leave edit mode."""
+        """Esc: cancel a class change, or leave edit mode."""
+        self.cancel_relabel()
         self.back_to_overview()
 
     def _on_incomplete_toggled(self, flag: bool) -> None:
@@ -518,9 +600,10 @@ class MainWindow(QMainWindow):
             self._decide_at(*pixel, global_pos)
 
     def _resolve_at(self, x: int, y: int, global_pos: QPoint) -> None:
-        """Ask which class keeps the conflict area under ``(x, y)``."""
+        """Conflict area under ``(x, y)``: ask which class keeps it; else the piece."""
         blob_labels, count = self._conflicts()
         if not count or not blob_labels[y, x]:
+            self._piece_at(x, y, global_pos)
             return
         blob = blob_labels == blob_labels[y, x]
         involved = [self.classes.by_id(c) for c in self.session.layers.classes_in(blob)]
@@ -529,6 +612,26 @@ class MainWindow(QMainWindow):
             self.session.resolve(blob, action.data()[1])
             self._blobs = None
             self._refresh()
+
+    def _piece_at(self, x: int, y: int, global_pos: QPoint) -> None:
+        """Offer to change the class of, or discard, the label piece at a pixel."""
+        layers = self.session.layers
+        hits = [cid for cid, layer in layers.maps.items() if layer[y, x]]
+        if not hits:
+            return
+        class_id = hits[0]  # not a conflict pixel, so the only class there
+        piece = component_at(layers.mask(class_id), x, y)
+        area = int(np.count_nonzero(piece))
+        owner = self.classes.by_id(class_id)
+        action = component_menu(self, owner, area).exec_(global_pos)
+        if not (action and action.data()):
+            return
+        if action.data()[1] == "change":
+            self.start_relabel(class_id, piece)
+            return
+        self.session.discard_component(piece, class_id)
+        self._blobs = None
+        self._refresh()
 
     def _decide_at(self, x: int, y: int, global_pos: QPoint) -> None:
         """Ask to accept or reject the review item under ``(x, y)``."""
@@ -630,13 +733,14 @@ class MainWindow(QMainWindow):
             return
         review = session.review if self.mode == Mode.REVIEW else None
         selected = self.edit_cid if self.mode == Mode.EDIT else None
+        highlight = self._relabel[1] if self.mode == Mode.RELABEL else None
         self.view.canvas.set_overlay(
-            self.renderer.render(session.layers, selected, review)
+            self.renderer.render(session.layers, selected, review, highlight)
         )
         index = self.dataset.index_of(session.stem)
-        self.image_title.setText(
-            f"{session.stem}   ({index + 1} / {len(self.dataset)})"
-        )
+        self.image_title.setText(_breakable(session.stem))
+        self.image_title.setToolTip(session.stem)
+        self.image_counter.setText(f"Image {index + 1} / {len(self.dataset)}")
         self.status_text.setText(f"Status: {STATUS_TEXT[session.status]}")
         self.prev_btn.setEnabled(index > 0)
         self.next_btn.setEnabled(index < len(self.dataset) - 1)
@@ -648,6 +752,7 @@ class MainWindow(QMainWindow):
             Mode.OVERVIEW: self._refresh_overview,
             Mode.EDIT: self._refresh_edit,
             Mode.REVIEW: self._refresh_review,
+            Mode.RELABEL: self._refresh_relabel,
         }[self.mode]
         refresh_page()
 
@@ -675,6 +780,11 @@ class MainWindow(QMainWindow):
         self.incomplete_btn.blockSignals(True)
         self.incomplete_btn.setChecked(edited.name in self.session.incomplete)
         self.incomplete_btn.blockSignals(False)
+
+    def _refresh_relabel(self) -> None:
+        """Title naming the piece's current class."""
+        name = self.classes.by_id(self._relabel[0]).name
+        self.relabel_title.setText(f"Change class of the {name} piece")
 
     def _refresh_review(self) -> None:
         """Pending counter and button states."""
@@ -718,6 +828,15 @@ def _hint(text: str) -> QLabel:
     label = QLabel(text)
     label.setStyleSheet("color: #777;")
     return label
+
+
+def _breakable(text: str) -> str:
+    """Let a word-wrapped label break ``text`` anywhere.
+
+    A zero-width space follows each character, so a long file name wraps instead
+    of widening the side panel.
+    """
+    return ZERO_WIDTH_SPACE.join(text)
 
 
 def _plural(count: int, noun: str) -> str:
