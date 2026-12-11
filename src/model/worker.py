@@ -5,6 +5,10 @@ or a new prompt); results carry it back so the UI can drop stale ones. A job
 submitted on a *channel* replaces any not-yet-started job of the same channel
 (rapid re-prompting). Prefetch jobs (encode the next image) run only when nothing
 else is waiting.
+
+This module does not import torch: the engine is built by a factory inside the
+``load`` job, so the slow torch import runs on the worker thread, never on the
+GUI thread.
 """
 
 from __future__ import annotations
@@ -13,13 +17,16 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from ..core.dataset import load_rgb
-from .sam3_engine import ClassPrompt, ModelLoadError, Sam3Engine
+
+if TYPE_CHECKING:
+    from .sam3_engine import Sam3Engine
 
 BUSY_TEXT = {
     "load": "Loading SAM3...",
@@ -54,17 +61,20 @@ class Job:
 class ModelWorker(QThread):
     """Runs a ``Sam3Engine`` on its own thread; talks to the UI through signals.
 
+    The first job must be ``load``: it builds the engine with ``engine_factory``
+    (which imports torch), loads the weights and caches the prompt features.
+
     Signals:
         loaded(DeviceInfo): The model is ready.
-        load_failed(str): The model could not be loaded.
+        load_failed(str): The model (or torch itself) could not be loaded.
         result(str, int, dict): ``kind``, ``gen`` and the payload of a job.
         failed(str, int, str): ``kind``, ``gen`` and an error message.
         busy(bool, str): Whether a foreground job runs, and what it does.
         notice(str): A message for the user, e.g. the CPU fallback.
-        progress(str): Progress text of a long job.
+        progress(str): Progress text of a long job (also the load stages).
 
     Args:
-        engine: The engine to run.
+        engine_factory: Builds the engine; called on the worker thread.
         parent: Optional Qt parent.
     """
 
@@ -76,10 +86,10 @@ class ModelWorker(QThread):
     notice = pyqtSignal(str)
     progress = pyqtSignal(str)
 
-    def __init__(self, engine: Sam3Engine, parent=None):
+    def __init__(self, engine_factory: Callable[[], Sam3Engine], parent=None):
         super().__init__(parent)
-        self.engine = engine
-        self.engine.on_notice = self._notice
+        self.engine_factory = engine_factory
+        self.engine: Sam3Engine | None = None
         self.ready = False
         self._jobs: deque[Job] = deque()
         self._prefetch: deque[Job] = deque()
@@ -173,11 +183,11 @@ class ModelWorker(QThread):
             if handler is None:
                 raise ValueError(f"unknown job {job.kind}")
             payload = handler(job)
-        except ModelLoadError as exc:
-            log.error("SAM3 could not be loaded: %s", exc)
-            self.load_failed.emit(str(exc))
-            return
         except Exception as exc:  # report, keep the thread alive
+            if job.kind == "load":  # a missing torch DLL, bad weights...
+                log.exception("SAM3 could not be loaded")
+                self.load_failed.emit(_load_error_text(exc))
+                return
             log.exception("%s job failed", job.kind)
             if not job.prefetch:
                 self.failed.emit(job.kind, job.gen, f"{type(exc).__name__}: {exc}")
@@ -195,9 +205,14 @@ class ModelWorker(QThread):
 
     # ------------------------------------------------------------------ job handlers
     def _load(self, job: Job) -> None:
-        """Load the model and cache the text features of all class prompts."""
+        """Build the engine, load the model and cache the class prompt features."""
+        self.progress.emit("Importing PyTorch...")
+        self.engine = self.engine_factory()
+        self.engine.on_notice = self._notice
+        self.progress.emit("Loading the SAM3 weights...")
         start = time.perf_counter()
         info = self.engine.load()
+        self.progress.emit("Preparing the class prompts...")
         self.engine.prepare_texts(job.args.get("prompts", []))
         load_seconds = info.timings.get("load_s", 0)
         info.timings["text_features_s"] = time.perf_counter() - start - load_seconds
@@ -224,6 +239,8 @@ class ModelWorker(QThread):
 
     def _auto_label(self, job: Job) -> dict[str, Any]:
         """Objects mask of every class; ``classes`` are plain dicts from the UI."""
+        from .sam3_engine import ClassPrompt  # torch is loaded by now
+
         key = self._ensure_encoded(job)
         classes = [ClassPrompt(**c) for c in job.args["classes"]]
         masks = self.engine.auto_label(
@@ -260,6 +277,18 @@ class ModelWorker(QThread):
         key = job.args["key"]
         self.engine.encode(key, job.args["rgb"])
         return key
+
+
+def _load_error_text(exc: Exception) -> str:
+    """Message for a failed ``load`` job.
+
+    ``ModelLoadError`` messages are written for the user. It is matched by name
+    because importing ``sam3_engine`` here would import torch, which may be the
+    very thing that failed.
+    """
+    if type(exc).__name__ == "ModelLoadError":
+        return str(exc)
+    return f"The model runtime could not be started:\n{type(exc).__name__}: {exc}"
 
 
 def _request(job: Job) -> dict[str, Any]:

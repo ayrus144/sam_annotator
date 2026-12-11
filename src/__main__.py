@@ -74,7 +74,7 @@ def main() -> int:
     window.show()
     window.start()
     app.processEvents()
-    start_model(window, cfg)  # importing torch takes seconds: after the window is up
+    start_model(window, cfg)  # torch loads on the worker thread, after the window
     return app.exec_()
 
 
@@ -171,28 +171,31 @@ def choose_dataset(settings: QSettings) -> Dataset | None:
 
 
 def start_model(window, cfg: AppConfig) -> None:
-    """Create the engine and worker; on failure keep the app usable without them.
+    """Start the worker, which imports torch and loads SAM3 on its own thread.
 
-    ``SAMAT_DEVICE=cpu`` forces the CPU.
+    ``SAMAT_DEVICE=cpu`` forces the CPU. A broken install (e.g. a torch DLL
+    that fails to load) is reported by the worker's ``load_failed`` signal and
+    the app stays usable without the model.
 
     Args:
         window: The ``MainWindow``.
         cfg: Application settings.
     """
-    model_dir = locate_model_dir(window, cfg.model_dir, QSettings("SAMAT", "SAMAT"))
-    try:
-        from src.model.sam3_engine import Sam3Engine
-        from src.model.worker import ModelWorker
+    from src.model.worker import ModelWorker  # no torch import
 
-        engine = Sam3Engine(
+    model_dir = locate_model_dir(window, cfg.model_dir, QSettings("SAMAT", "SAMAT"))
+
+    def make_engine():
+        """Import torch and build the engine (runs on the worker thread)."""
+        from src.model.sam3_engine import Sam3Engine
+
+        return Sam3Engine(
             model_dir,
             cfg.min_vram_gb,
             force_device=os.environ.get("SAMAT_DEVICE") or None,
         )
-        window.attach_worker(ModelWorker(engine))
-    except Exception as exc:  # a broken install
-        log.exception("The model runtime could not be started")
-        window.set_model_unavailable(f"The model runtime could not be started:\n{exc}")
+
+    window.attach_worker(ModelWorker(make_engine))
 
 
 def locate_model_dir(parent, configured: Path, settings: QSettings) -> Path:

@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QShortcut,
     QStackedWidget,
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
         self._auto_pending: str | None = None
         self._blobs: tuple[np.ndarray, int] | None = None
         self._review_cursor = -1
+        self.loading_dialog: QProgressDialog | None = None
 
         self.setWindowTitle(f"SAMAT - {dataset.root.name}")
         self.resize(1500, 950)
@@ -294,10 +296,15 @@ class MainWindow(QMainWindow):
     def attach_worker(self, worker) -> None:
         """Connect the model worker, start it and load SAM3 in the background.
 
+        A modal loading window shows the load stages until the model is ready
+        or has failed.
+
         Args:
             worker: A ``ModelWorker`` (not yet started).
         """
         self.worker = worker
+        self._show_loading_dialog()
+        worker.progress.connect(self._on_load_progress)
         worker.loaded.connect(self._on_model_loaded)
         worker.load_failed.connect(self.set_model_unavailable)
         worker.result.connect(self._on_result)
@@ -309,12 +316,39 @@ class MainWindow(QMainWindow):
         prompts = [p for c in self.cfg.classes.values() for p in c.prompts]
         worker.submit("load", prompts=prompts)
 
+    def _show_loading_dialog(self) -> None:
+        """Open the modal "Loading SAM3" window (no cancel, no close button)."""
+        dialog = QProgressDialog("Starting...", "", 0, 0, self)
+        dialog.setWindowTitle("Loading SAM3")
+        dialog.setCancelButton(None)
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setWindowFlags(
+            (dialog.windowFlags() | Qt.CustomizeWindowHint) & ~Qt.WindowCloseButtonHint
+        )
+        dialog.setMinimumDuration(0)
+        dialog.setMinimumWidth(360)
+        dialog.show()
+        self.loading_dialog = dialog
+
+    def _on_load_progress(self, text: str) -> None:
+        """Show a load stage in the loading window, while it is open."""
+        if self.loading_dialog is not None:
+            self.loading_dialog.setLabelText(text)
+
+    def _close_loading_dialog(self) -> None:
+        """Close the loading window, if it is open."""
+        if self.loading_dialog is not None:
+            self.loading_dialog.close()
+            self.loading_dialog.deleteLater()
+            self.loading_dialog = None
+
     def set_model_unavailable(self, message: str) -> None:
         """Disable Auto label and explain why.
 
         Args:
             message: Why the model cannot be used.
         """
+        self._close_loading_dialog()
         self.model_ready = False
         self.model_error = message
         self.device_label.setText("SAM3 unavailable")
@@ -373,6 +407,7 @@ class MainWindow(QMainWindow):
 
     def _on_model_loaded(self, info) -> None:
         """Show the device, record the model in the metadata, start encoding."""
+        self._close_loading_dialog()
         self.model_ready = True
         where = f"GPU ({info.name})" if info.device == "cuda" else "CPU"
         self.device_label.setText(f"SAM3 on {where}")
