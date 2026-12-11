@@ -82,7 +82,7 @@ Your output structure may look like this:
 ### Prerequisites: Environment setup and SAM Model
 
 - `Python 3.12`
-- `PyTorch` 2.14.1 and `torchvision` 0.29.1 (CUDA build for GPU machines; the same build also runs on the CPU)
+- `PyTorch` 2.8.0 and `torchvision` 0.23.0 (CUDA build for GPU machines; the same build also runs on the CPU)
 - `transformers` 5.24.0 (pinned: the SAM3 API is still changing) and others as mentioned in `requirements.txt`
 - The SAM3 weights: the fp32 `facebook/sam3` Hugging Face folder (about 3.4 GB) in `assets/sam3`. The model is gated: accept the SAM License on Hugging Face, then download it once (file list below). The app itself never needs a network connection or an HF account.
 
@@ -98,7 +98,7 @@ conda create -n samat python=3.12
 conda activate samat
 
 ## Install from the PyTorch index for CUDA support (here CUDA 12.6)
-pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu126
+pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126
 ## Environment setup with requirements.txt 
 ## (requirements-dev.txt adds pytest, ruff, jupyter)
 pip install -r requirements.txt

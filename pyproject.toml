@@ -11,8 +11,8 @@ authors = [
 requires-python = ">=3.12,<3.13"
 version = "2.0.0"
 dependencies = [
-    "torch==2.14.1",
-    "torchvision==0.29.1",
+    "torch==2.8.0",
+    "torchvision==0.23.0",
     "transformers==5.24.0",
     "tokenizers==0.23.3",
     "safetensors==0.8.0",

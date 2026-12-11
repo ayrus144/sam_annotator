@@ -1,6 +1,6 @@
 # SAMAT v2 runtime (Python 3.12). Install torch/torchvision first from the PyTorch index that
 # matches the machine, e.g. CUDA 12.6:
-#   pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu126
+#   pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126
 #   Then continue, pip install -r requirements.txt
 
 transformers==5.24.0         # pinned: the SAM3 API is still changing; all calls live in src/model/sam3_engine.py

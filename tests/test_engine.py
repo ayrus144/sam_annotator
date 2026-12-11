@@ -4,6 +4,8 @@ Transformers is the reference: the engine's outputs must match the stock
 transformers pipeline (the only change is the shared backbone pass).
 """
 
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,25 @@ WEIGHTS = REPO / "assets" / "sam3"
 needs_weights = pytest.mark.skipif(
     not (WEIGHTS / "model.safetensors").is_file(), reason="SAM3 weights not present"
 )
+
+
+# SAMAT imports PyQt5 before torch. On Windows, torch 2.9.* - 2.14.* this fail
+# with "OSError: [WinError 1114] A dynamic link library (DLL) initialization
+# routine failed"; a fresh interpreter reproduces the real import order.
+IMPORT_ORDER_CHECK = (
+    "from PyQt5.QtWidgets import QApplication; import torch; "
+    "print(torch.__version__); print(torch.cuda.is_available())"
+)
+
+
+def test_torch_imports_after_pyqt5():
+    done = subprocess.run(
+        [sys.executable, "-c", IMPORT_ORDER_CHECK],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_missing_or_incomplete_weights_give_friendly_error(tmp_path):

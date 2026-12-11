@@ -36,6 +36,8 @@ METADATA_PACKAGES = (
     "filelock",
     "pyyaml",
 )
+# Kernel file stems, see torchvision_kernels.
+TORCHVISION_KERNELS = ("_C", "image", "_C_stable", "image_stable")
 # Development tools and backends SAMAT never uses (kept out if installed).
 EXCLUDES = [
     "IPython",
@@ -55,15 +57,20 @@ EXCLUDES = [
 def torchvision_kernels():
     """torchvision loads its kernels with torch.ops.load_library, which
     PyInstaller does not detect (without them: "torchvision::nms does not
-    exist"): _C_stable.pyd/.so and image_stable.pyd/.so."""
+    exist"). Their names depend on the version: _C and image (torchvision
+    0.23, the pinned one) or _C_stable and image_stable (0.24 and later),
+    as .pyd on Windows and .so on Linux."""
     folder = Path(torchvision.__file__).parent
     kernels = [
         (str(path), "torchvision")
-        for path in folder.glob("*_stable.*")
+        for path in folder.iterdir()
         if path.suffix in (".pyd", ".so")
+        and path.name.split(".")[0] in TORCHVISION_KERNELS
     ]
     if not kernels:
-        raise SystemExit(f"No torchvision *_stable kernels found in {folder}")
+        raise SystemExit(
+            f"No torchvision kernels ({', '.join(TORCHVISION_KERNELS)}) in {folder}"
+        )
     return kernels
 
 
