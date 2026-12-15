@@ -238,7 +238,7 @@ class ModelWorker(QThread):
         return None if job.prefetch else {"key": key}
 
     def _auto_label(self, job: Job) -> dict[str, Any]:
-        """Objects mask of every class; ``classes`` are plain dicts from the UI."""
+        """Disjoint mask of every class; ``classes`` are plain dicts from the UI."""
         from .sam3_engine import ClassPrompt  # torch is loaded by now
 
         key = self._ensure_encoded(job)

@@ -72,7 +72,8 @@ def main() -> int:
         QMessageBox.critical(None, "Cannot open dataset", f"{dataset.root}\n\n{exc}")
         return 1
     window.show()
-    window.start()
+    if not window.start():
+        return 1
     app.processEvents()
     start_model(window, cfg)  # torch loads on the worker thread, after the window
     return app.exec_()
@@ -193,6 +194,7 @@ def start_model(window, cfg: AppConfig) -> None:
             model_dir,
             cfg.min_vram_gb,
             force_device=os.environ.get("SAMAT_DEVICE") or None,
+            ignore_bottom_px=cfg.strip_px,
         )
 
     window.attach_worker(ModelWorker(make_engine))

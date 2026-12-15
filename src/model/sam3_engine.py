@@ -20,6 +20,8 @@ Outputs match the HF transformers pipeline (the reference); only the shared
 
 Coordinates in and out are original-image pixels, ``(x, y)``, and boxes are
 ``[x1, y1, x2, y2]``; conversion to the processors' formats happens only here.
+The models never see the ignored bottom rows: they are cropped before encoding, and
+every returned mask gets them back as empty rows, so it has the original image size.
 """
 
 from __future__ import annotations
@@ -93,15 +95,11 @@ class ClassPrompt:
 
     Attributes:
         name: Class name.
-        prompts: Text prompts whose detections are united.
-        det_threshold: Minimum detection score.
-        mask_threshold: Mask probability threshold.
+        prompts: Text prompts; a pixel's class score is the highest of theirs.
     """
 
     name: str
     prompts: list[str]
-    det_threshold: float
-    mask_threshold: float
 
 
 @dataclass
@@ -131,12 +129,32 @@ class DeviceInfo:
 
 @dataclass
 class _Embedding:
-    """Cached image features for both models."""
+    """Cached image features for both models.
 
-    size: tuple[int, int]  # (height, width) of the original image
+    Attributes:
+        size: ``(height, width)`` of the encoded image, without the ignored rows.
+        detector: Detector features.
+        tracker: Tracker features.
+    """
+
+    size: tuple[int, int]
     detector: Sam3VisionEncoderOutput
     tracker: list[torch.Tensor]
-    rgb: np.ndarray | None = None  # kept so an OOM fallback can re-encode on the CPU
+
+    def cpu(self) -> _Embedding:
+        """A copy of the features on the CPU."""
+        features = self.detector
+        return _Embedding(
+            self.size,
+            Sam3VisionEncoderOutput(
+                last_hidden_state=features.last_hidden_state.cpu(),
+                fpn_hidden_states=tuple(m.cpu() for m in features.fpn_hidden_states),
+                fpn_position_encoding=tuple(
+                    m.cpu() for m in features.fpn_position_encoding
+                ),
+            ),
+            [m.cpu() for m in self.tracker],
+        )
 
 
 class Sam3Engine:
@@ -149,6 +167,8 @@ class Sam3Engine:
         min_vram_gb: GPUs with less memory are not used.
         force_device: ``"cpu"`` to never use the GPU.
         max_cached_images: Number of encoded images kept (LRU).
+        ignore_bottom_px: Pixel rows at the bottom of every image that the models
+            do not see; masks are empty there.
     """
 
     def __init__(
@@ -157,11 +177,13 @@ class Sam3Engine:
         min_vram_gb: float = 6,
         force_device: str | None = None,
         max_cached_images: int = 2,
+        ignore_bottom_px: int = 0,
     ):
         self.model_dir = Path(model_dir)
         self.min_vram_gb = min_vram_gb
         self.force_device = force_device
         self.max_cached_images = max_cached_images
+        self.ignore_bottom_px = ignore_bottom_px
         self.info = DeviceInfo("cpu")
         self.detector: Sam3Model | None = None
         self.tracker: Sam3TrackerModel | None = None
@@ -230,9 +252,9 @@ class Sam3Engine:
             return function(*args, **kwargs)
 
     def _fall_back_to_cpu(self, reason: str) -> None:
-        """Move everything to the CPU and re-encode the most recent image."""
-        recent = [(k, e.rgb) for k, e in self._embeddings.items() if e.rgb is not None]
-        self._embeddings.clear()
+        """Move everything to the CPU, the encoded images included."""
+        for key, embedding in self._embeddings.items():
+            self._embeddings[key] = embedding.cpu()
         self._text_cache = {
             prompt: (
                 BaseModelOutputWithPooling(pooler_output=features.pooler_output.cpu()),
@@ -250,8 +272,6 @@ class Sam3Engine:
         self._place_on_device()
         gc.collect()
         torch.cuda.empty_cache()
-        for key, rgb in recent[-1:]:  # the current image, so the call can be retried
-            self._embeddings[key] = self._encode(rgb)
         if self.on_notice:
             self.on_notice(self.info.note)
 
@@ -300,20 +320,24 @@ class Sam3Engine:
         Args:
             key: Cache key, usually the image stem.
             rgb: H x W x 3 uint8 image.
+
+        Raises:
+            ValueError: If the ignored rows cover the whole image.
         """
         if key in self._embeddings:
             self._embeddings.move_to_end(key)
             return
-        embedding = self._run(self._encode, rgb)
-        embedding.rgb = rgb
-        self._embeddings[key] = embedding
+        self._embeddings[key] = self._run(self._encode, rgb)
         while len(self._embeddings) > self.max_cached_images:
             self._embeddings.popitem(last=False)
             self._free_cuda_cache()
 
     @torch.inference_mode()
     def _encode(self, rgb: np.ndarray) -> _Embedding:
-        """Run the shared backbone once and both necks on its output."""
+        """Crop the ignored rows, run the shared backbone once, then both necks."""
+        rgb = rgb[: max(0, len(rgb) - self.ignore_bottom_px)]
+        if not len(rgb):
+            raise ValueError("The ignored rows cover the whole image")
         pixel_values = self.detector_processor(images=rgb, return_tensors="pt")[
             "pixel_values"
         ].to(self.device)
@@ -366,6 +390,11 @@ class Sam3Engine:
         except KeyError:
             raise KeyError(f"image {key!r} is not encoded") from None
 
+    def _pad_bottom(self, masks: np.ndarray) -> np.ndarray:
+        """Append the ignored rows, empty, to ``(..., H, W)`` masks or maps."""
+        padding = [(0, 0)] * (masks.ndim - 2) + [(0, self.ignore_bottom_px), (0, 0)]
+        return np.pad(masks, padding)
+
     # ------------------------------------------------------------------ detector
     def auto_label(
         self,
@@ -373,11 +402,15 @@ class Sam3Engine:
         classes: Sequence[ClassPrompt],
         progress: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, np.ndarray]:
-        """Objects mask of every class: the union of instances over its prompts.
+        """Label every pixel with the class that scores highest there.
+
+        Scores come from the semantic head, which rates every pixel for a
+        prompt, so large areas without clear instances (ground, foliage) are
+        labelled too. The masks are disjoint (see ``compose_scores``).
 
         Args:
             key: An encoded image.
-            classes: Per-class prompts and thresholds.
+            classes: Per-class prompts.
             progress: Called as ``progress(index, total, class_name)``.
 
         Returns:
@@ -387,22 +420,36 @@ class Sam3Engine:
             KeyError: If the image is not encoded.
         """
         self.prepare_texts([p for c in classes for p in c.prompts])
-        masks = {}
+        class_scores = []
         for index, class_prompt in enumerate(classes):
             if progress:
                 progress(index, len(classes), class_prompt.name)
-            mask = np.zeros(self._embedding(key).size, bool)
-            for prompt in class_prompt.prompts:
-                result = self.detect(
-                    key,
-                    text=prompt,
-                    det_threshold=class_prompt.det_threshold,
-                    mask_threshold=class_prompt.mask_threshold,
-                )
-                if len(result.instances):
-                    mask |= result.instances.any(axis=0)
-            masks[class_prompt.name] = mask
-        return masks
+            prompt_scores = [
+                self._run(self._semantic_scores, key, prompt)
+                for prompt in class_prompt.prompts
+            ]
+            class_scores.append(torch.stack(prompt_scores).amax(0))
+        masks = compose_scores(torch.stack(class_scores), self._embedding(key).size)
+        return {
+            class_prompt.name: self._pad_bottom(mask)
+            for class_prompt, mask in zip(classes, masks, strict=True)
+        }
+
+    @torch.inference_mode()
+    def _semantic_scores(self, key: str, prompt: str) -> torch.Tensor:
+        """Low-res ``(h, w)`` probability map of a text prompt, on the CPU."""
+        output = self._detector_output(self._embedding(key), prompt)
+        return output.semantic_seg[0, 0].float().sigmoid().cpu()
+
+    def _detector_output(self, embedding: _Embedding, text: str, **box_inputs):
+        """Raw detector output for a text prompt and optional box inputs."""
+        features, attention_mask = self._text(text)
+        return self.detector(
+            vision_embeds=embedding.detector,
+            text_embeds=features,
+            attention_mask=attention_mask,
+            **box_inputs,
+        )
 
     def detect(
         self,
@@ -443,15 +490,9 @@ class Sam3Engine:
         """
         embedding = self._embedding(key)
         height, width = embedding.size
-        features, attention_mask = self._text(
-            text if text is not None else EXEMPLAR_TEXT
-        )
         box_inputs = {} if box is None else self._box_inputs(box, embedding.size)
-        output = self.detector(
-            vision_embeds=embedding.detector,
-            text_embeds=features,
-            attention_mask=attention_mask,
-            **box_inputs,
+        output = self._detector_output(
+            embedding, text if text is not None else EXEMPLAR_TEXT, **box_inputs
         )
         result = self.detector_processor.post_process_instance_segmentation(
             output,
@@ -467,7 +508,9 @@ class Sam3Engine:
             align_corners=False,
         )
         semantic = semantic[0, 0].sigmoid().cpu().numpy().astype(np.float32)
-        return DetectResult(instances=instances, semantic=semantic)
+        return DetectResult(
+            instances=self._pad_bottom(instances), semantic=self._pad_bottom(semantic)
+        )
 
     def _box_inputs(
         self, box: Sequence[float], size: tuple[int, int]
@@ -538,9 +581,41 @@ class Sam3Engine:
             output.pred_masks.cpu(), encoded["original_sizes"]
         )[0]
         return TrackResult(
-            masks=masks.reshape(-1, height, width).bool().numpy(),
+            masks=self._pad_bottom(masks.reshape(-1, height, width).bool().numpy()),
             iou=output.iou_scores.reshape(-1).float().cpu().numpy(),
         )
+
+
+def compose_scores(scores: torch.Tensor, size: tuple[int, int]) -> np.ndarray:
+    """Give every pixel to its highest-scoring class.
+
+    A pixel stays unlabelled where "none of the classes" (1 - the best score, taken
+    at low resolution) scores higher, which is where no class reaches about 0.5.
+
+    Args:
+        scores: ``(classes, h, w)`` low-res probabilities, on the CPU.
+        size: ``(height, width)`` of the result.
+
+    Returns:
+        ``(classes, height, width)`` bool masks that do not overlap. On a tie, the
+        first class wins.
+
+    Example:
+        >>> scores = torch.tensor([[[0.9, 0.6, 0.1]], [[0.2, 0.8, 0.3]]])
+        >>> compose_scores(scores, (1, 3)).astype(int).tolist()
+        [[[1, 0, 0]], [[0, 1, 0]]]
+    """
+    none_score = 1 - scores.amax(0, keepdim=True)
+    upscaled = interpolate(
+        torch.cat([scores, none_score])[None],
+        size=size,
+        mode="bilinear",
+        align_corners=False,
+    )[0].numpy()
+    class_scores, none_score = upscaled[:-1], upscaled[-1]
+    winner = class_scores.argmax(0)
+    is_labelled = class_scores.max(0) >= none_score
+    return np.stack([(winner == i) & is_labelled for i in range(len(class_scores))])
 
 
 def _load_models(model_dir: Path):

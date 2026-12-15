@@ -5,9 +5,9 @@
   "cleanup": {"small_area_below": 200},
   "classes": {
     "road": {"prompts": ["road", "forest path"]},
-    "bareground_rock": {"prompts": ["rock", "moss"]},
+    "bareground_rock": {"prompts": ["bare ground", "rock"]},
     "ground_vegetation": {"prompts": ["grass", "low vegetation"]},
-    "rejuvenation": {"prompts": ["young tree", "saplings"]},
+    "rejuvenation": {"prompts": ["young tree", "sapling"]},
     "tree_trunk": {"prompts": ["tree trunk"]},
     "trees_background": {"prompts": ["tree canopy"]},
     "snow": {"prompts": ["snow"]},

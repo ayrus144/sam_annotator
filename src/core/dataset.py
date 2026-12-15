@@ -7,7 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageOps
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
@@ -125,6 +125,47 @@ def _image_files(folder: Path) -> list[Path]:
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
     return sorted(files, key=lambda p: p.name.lower())
+
+
+def image_size(path: Path) -> tuple[int, int]:
+    """Read the upright size of an image from its header, without decoding it.
+
+    Args:
+        path: Image file.
+
+    Returns:
+        ``(height, width)`` after applying the EXIF orientation.
+
+    Raises:
+        OSError: If the file cannot be read.
+    """
+    with Image.open(path) as image:
+        width, height = image.size
+        is_sideways = image.getexif().get(ExifTags.Base.Orientation, 1) >= 5
+    return (width, height) if is_sideways else (height, width)
+
+
+def ignore_problem(path: Path, strip_px: int) -> str:
+    """Check that the ignore region leaves some of an image to label.
+
+    Args:
+        path: Image file.
+        strip_px: Height of the ignored bottom strip.
+
+    Returns:
+        A message for the user, or an empty string if there are rows left.
+
+    Raises:
+        OSError: If the file cannot be read.
+    """
+    height, _ = image_size(path)
+    if height > strip_px:
+        return ""
+    return (
+        f"{path.name} cannot be labelled: it is {height} px high and the bottom "
+        f"{strip_px} px are ignored, so nothing is left.\n\n"
+        "The ignored height is ignore.bottom_strip_px in annotator.json."
+    )
 
 
 def load_rgb(path: Path) -> np.ndarray:

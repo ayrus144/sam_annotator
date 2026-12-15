@@ -16,9 +16,11 @@ torch = pytest.importorskip("torch")
 from src.core.dataset import load_rgb  # noqa: E402
 from src.model.sam3_engine import (  # noqa: E402
     MIN_REPORTED_VRAM_FRACTION,
+    ClassPrompt,
     ModelLoadError,
     Sam3Engine,
     check_model_dir,
+    compose_scores,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -64,6 +66,17 @@ def test_vram_fraction_accepts_real_6gb_cards_only():
     assert rtx_2060_reported_gib >= 6 * MIN_REPORTED_VRAM_FRACTION
     four_gb_card_gib = 4.0
     assert four_gb_card_gib < 6 * MIN_REPORTED_VRAM_FRACTION
+
+
+def test_compose_scores_highest_class_wins():
+    scores = torch.tensor([[[0.9, 0.6, 0.1, 0.7]], [[0.2, 0.8, 0.3, 0.7]]])
+    masks = compose_scores(scores, (1, 4))
+    assert masks[:, 0].tolist() == [
+        [True, False, False, True],  # a tie goes to the first class
+        [False, True, False, False],  # third pixel: no class reaches 0.5
+    ]
+    upscaled = compose_scores(torch.rand(3, 8, 8), (50, 70))
+    assert upscaled.shape == (3, 50, 70) and upscaled.sum(0).max() == 1
 
 
 @pytest.fixture(scope="module")
@@ -134,6 +147,70 @@ def test_engine_matches_stock_transformers(engine):
     exemplar = eng.detect("x", box=[700, 0, 1000, 300])
     assert exemplar.instances.shape[1:] == (h, w)
     assert eng.detect("x", text="road", det_threshold=1.0).instances.shape == (0, h, w)
+
+
+@needs_weights
+def test_ignored_rows_are_cropped_and_padded_back(engine, monkeypatch):
+    rgb = load_rgb(REPO / "example_dataset/images/000003_exif.jpg")
+    height, width = rgb.shape[:2]
+    classes = [
+        ClassPrompt("road", ["road", "forest path"]),
+        ClassPrompt("sky", ["sky"]),
+    ]
+
+    def outputs(key):
+        auto = engine.auto_label(key, classes)
+        found = engine.detect(key, text="road")
+        exemplar = engine.detect(key, box=[700, 0, 1000, 300])
+        track = engine.track(key, points=[(960, 800, 1)])
+        return [np.stack(list(auto.values()))] + [
+            found.instances,
+            found.semantic,
+            exemplar.instances,
+            track.masks,
+        ]
+
+    engine.encode("cropped by hand", rgb[:-135])
+    expected = outputs("cropped by hand")
+    monkeypatch.setattr(engine, "ignore_bottom_px", 135)
+    engine.encode("cropped by the engine", rgb)
+    for ours, reference in zip(outputs("cropped by the engine"), expected, strict=True):
+        assert ours.shape[-2:] == (height, width) and not ours[..., -135:, :].any()
+        assert np.array_equal(ours[..., :-135, :], reference)
+    assert expected[0].any()
+    with pytest.raises(ValueError, match="whole image"):
+        engine.encode("too short", rgb[:135])
+
+
+@needs_weights
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_out_of_memory_moves_the_encodings_to_the_cpu(monkeypatch):
+    eng = Sam3Engine(WEIGHTS, 6)
+    eng.load()
+    if eng.device.type != "cuda":
+        pytest.skip("the GPU is too small")
+    rgb = load_rgb(REPO / "example_dataset/images/000003_exif.jpg")
+    eng.encode("current", rgb)
+    eng.encode("prefetched next", rgb[:, ::-1].copy())
+    on_gpu = eng.detect("current", text="road")
+
+    def no_encoding(_rgb):
+        raise AssertionError("an encoded image was encoded again")
+
+    detect_once = eng._detect
+
+    def out_of_memory_on_gpu(*args):
+        if eng.device.type == "cuda":
+            raise torch.OutOfMemoryError("simulated")
+        return detect_once(*args)
+
+    monkeypatch.setattr(eng, "_encode", no_encoding)
+    monkeypatch.setattr(eng, "_detect", out_of_memory_on_gpu)
+    on_cpu = eng.detect("current", text="road")
+    assert eng.device.type == "cpu" and eng.has_image("prefetched next")
+    assert on_cpu.instances.shape == on_gpu.instances.shape
+    assert _disagreement(on_cpu.instances, on_gpu.instances) < 1e-3
+    assert eng.track("current", points=[(960, 800, 1)]).masks.any()
 
 
 def _disagreement(a: np.ndarray, b: np.ndarray) -> float:
