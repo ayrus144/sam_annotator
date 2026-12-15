@@ -1,82 +1,62 @@
-"""Right-click menus. Each action carries its meaning in ``data()``."""
+"""Right-click menu: one builder for label pieces, conflict areas and suggestions.
+
+Every action carries its meaning in ``data()``: ``("assign", class_id)``,
+``("discard",)``, ``("accept",)`` or ``("reject",)``.
+"""
 
 from __future__ import annotations
+
+from collections.abc import Iterable
 
 from PyQt5.QtWidgets import QMenu, QWidget
 
 from ..classes import ClassDef
-from ..core.cleanup import CleanupItem
 from .class_panel import swatch
 
-KIND_TEXT = {
-    "reassign": "Small piece of {source} inside {target}: make it {target}",
-    "remove_small": "Small piece of {source}: remove it",
-    "fill_hole": "Small unlabelled hole inside {target}: fill it",
-}
+CHANGE_CLASS = "Change class"
 
 
-def conflict_menu(parent: QWidget, involved: list[ClassDef]) -> QMenu:
-    """Menu to choose which class keeps the pixels of a conflict area.
-
-    Args:
-        parent: Parent widget.
-        involved: The overlapping classes.
-
-    Returns:
-        The menu; each class action has data ``("resolve", class_name)``.
-    """
-    menu = QMenu(parent)
-    menu.addAction("This area belongs to...").setEnabled(False)
-    for c in involved:
-        menu.addAction(swatch(c.color), c.name).setData(("resolve", c.name))
-    return menu
-
-
-def component_menu(parent: QWidget, owner: ClassDef, area: int) -> QMenu:
-    """Menu for one piece (connected component) of a class in overview mode.
-
-    Args:
-        parent: Parent widget.
-        owner: The class the piece belongs to.
-        area: Size of the piece in pixels.
-
-    Returns:
-        The menu; actions have data ``("piece", "change" | "discard")``.
-    """
-    menu = QMenu(parent)
-    menu.addAction(swatch(owner.color), f"{owner.name} piece ({area} px)").setEnabled(
-        False
-    )
-    menu.addSeparator()
-    menu.addAction("Change class...").setData(("piece", "change"))
-    menu.addAction("Discard").setData(("piece", "discard"))
-    return menu
-
-
-def cleanup_menu(
-    parent: QWidget, item: CleanupItem, source: ClassDef | None, target: ClassDef | None
+def area_menu(
+    parent: QWidget,
+    header: str,
+    classes: Iterable[ClassDef],
+    choices: Iterable[ClassDef] = (),
+    accept_text: str = "",
+    can_discard: bool = True,
 ) -> QMenu:
-    """Menu to accept or reject one cleanup suggestion.
+    """Menu for one area, with the same entries and wording in every mode.
+
+    Layout: the header; Accept / Reject (suggestions only); quick class choices
+    (e.g. the classes of a conflict area); the "Change class" submenu with every
+    class; Discard.
 
     Args:
         parent: Parent widget.
-        item: The suggestion; its current decision is shown checked.
-        source: Class losing the pixels, if any.
-        target: Class gaining the pixels, if any.
+        header: Description of the area (shown disabled).
+        classes: Every class, for the "Change class" submenu.
+        choices: Classes offered directly.
+        accept_text: Label of the Accept entry; empty for no Accept / Reject.
+        can_discard: Whether to offer Discard.
 
     Returns:
-        The menu; actions have data ``("cleanup", "accept" | "reject")``.
+        The menu.
     """
     menu = QMenu(parent)
-    text = KIND_TEXT[item.kind].format(
-        source=source.name if source else "", target=target.name if target else ""
-    )
-    menu.addAction(f"{text} ({item.area} px)").setEnabled(False)
+    menu.addAction(header).setEnabled(False)
     menu.addSeparator()
-    for decision in ("accept", "reject"):
-        action = menu.addAction(decision.capitalize())
-        action.setData(("cleanup", decision))
-        if item.decision == decision:
-            action.setCheckable(True)
-            action.setChecked(True)
+    if accept_text:
+        menu.addAction(accept_text).setData(("accept",))
+        menu.addAction("Reject (keep as it is)").setData(("reject",))
+        menu.addSeparator()
+    choices = list(choices)
+    for c in choices:
+        menu.addAction(swatch(c.color), c.name).setData(("assign", c.id))
+    if choices:
+        menu.addSeparator()
+    submenu = menu.addMenu(CHANGE_CLASS)
+    for c in classes:
+        key = f"[{c.shortcut}]  " if c.shortcut else ""
+        submenu.addAction(swatch(c.color), f"{key}{c.name}").setData(("assign", c.id))
+    if can_discard:
+        menu.addAction("Discard").setData(("discard",))
     return menu

@@ -56,23 +56,23 @@ class ClassPanel(QListWidget):
             lambda item: self.class_activated.emit(item.data(Qt.UserRole))
         )
 
-    def set_state(self, incomplete: set[str], areas: dict[int, int]) -> None:
+    def set_state(self, incomplete: set[str], has_pixels: dict[int, bool]) -> None:
         """Refresh the rows: labelled classes in bold, incomplete ones marked.
 
         Args:
             incomplete: Names of the classes marked incomplete.
-            areas: Labelled pixel count by class id.
+            has_pixels: Whether each class (by id) has labelled pixels.
         """
         for row, c in enumerate(self.classes):
             key = f"[{c.shortcut}] " if c.shortcut else NO_SHORTCUT
             mark = INCOMPLETE_MARK if c.name in incomplete else ""
-            has_pixels = areas.get(c.id, 0) > 0
+            labelled = has_pixels.get(c.id, False)
             item = self.item(row)
             item.setText(f"{key}{c.name}{mark}")
             font = item.font()
-            font.setBold(has_pixels)
+            font.setBold(labelled)
             item.setFont(font)
-            item.setToolTip("Has labelled pixels" if has_pixels else "Empty")
+            item.setToolTip("Has labelled pixels" if labelled else "Empty")
 
     def select_class(self, class_id: int | None) -> None:
         """Highlight a class row, or clear the selection when None."""

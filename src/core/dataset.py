@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -109,7 +109,7 @@ class Dataset:
         return self.labels_dir / f"{stem}.png"
 
     def state_path(self, stem: str) -> Path:
-        """Path of the working state npz for ``stem``."""
+        """Path of the saved record (ops, mask changes, masks) of ``stem``."""
         return self.state_dir / f"{stem}.npz"
 
     def relpath(self, path: Path) -> str:
@@ -144,20 +144,21 @@ def load_rgb(path: Path) -> np.ndarray:
         return np.asarray(upright.convert("RGB"), dtype=np.uint8).copy()
 
 
-def file_sha1(path: Path) -> str:
-    """SHA-1 hex digest of a file's bytes.
+def image_phash(rgb: np.ndarray) -> str:
+    """Perceptual hash of an image (64-bit DCT pHash).
+
+    The grey image is shrunk to 32 x 32, transformed with a DCT, and each of the
+    8 x 8 lowest frequencies becomes one bit: above the median or not. Re-encoding
+    or stripping metadata keeps the hash; other content or a rotation changes it.
+    Near-identical images (e.g. consecutive frames of a still scene) may share it.
 
     Args:
-        path: The file.
+        rgb: H x W x 3 uint8 image.
 
     Returns:
-        The 40-character hex digest.
-
-    Raises:
-        OSError: If the file cannot be read.
+        16 hex characters.
     """
-    digest = hashlib.sha1()
-    with open(path, "rb") as file:
-        for chunk in iter(lambda: file.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    grey = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    small = cv2.resize(grey, (32, 32), interpolation=cv2.INTER_AREA)
+    low = cv2.dct(small)[:8, :8]
+    return np.packbits(low > np.median(low)).tobytes().hex()

@@ -1,177 +1,255 @@
-"""Completion cleanup: suggestions the user accepts or rejects at "Mark complete".
+"""Small areas: specks, conflict slivers and holes, and where each should go.
 
-Ported from ``replace_surrounded_masks_opencv`` (old preprocessing script), which
-reassigned a small mask to the single label on its bounding-box border. Here the
-neighbourhood is the exact 1-pixel ring around the component (8-connectivity), and
-a component touching the image edge or the ignore strip is never "enclosed".
+An area is *small* below ``max_area`` pixels. There are three kinds, all
+8-connected and disjoint from each other:
 
-Suggestions, computed on the composed map (no conflicts):
+* ``speck``: a piece of one class outside any conflict, not joined to more of
+  its class through a conflict (the fringe of a large conflict is no speck).
+* ``sliver``: a conflict area (pixels in two or more classes).
+* ``hole``: unlabelled pixels (outside the ignore strip).
 
-* ``reassign``: a small component of label A fully enclosed by one label B -> B.
-* ``remove_small``: any other small component of a label -> unlabelled.
-* ``fill_hole``: a small unlabelled component fully enclosed by label B -> B.
+The 1-pixel ring around an area (``Ring``) decides its target, through one rule
+function per kind (``RULES``), so each kind can be changed on its own:
 
-Items are disjoint pixel sets, so any subset can be applied in any order.
+1. The ring touches no class: the speck or sliver is cleared; the hole stays.
+2. The ring touches exactly one class (other than a speck's own), whether or
+   not it also touches unlabelled pixels, the image edge or the ignore strip:
+   the area goes to that class.
+3. Otherwise the area should go to the class with the largest piece touching it
+   (for a sliver: among its overlapping classes; on a tie, the lower id).
+
+Cases 1 and 2 are applied automatically (``auto``); case 3 is a suggestion for
+the user to accept or reject. Areas overlapping ``cleanup_rejects`` (rejected
+before) are skipped. Ported in spirit from ``replace_surrounded_masks_opencv`` of
+the old preprocessing script.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from ..classes import IGNORE_VALUE
-from .masks import representative_point
+from .layers import LabelLayers
+from .masks import component_sizes, representative_point
 
+SPECK, SLIVER, HOLE = "speck", "sliver", "hole"
 _RING_KERNEL = np.ones((3, 3), np.uint8)
 
 
 @dataclass
-class CleanupItem:
-    """One cleanup suggestion.
+class SmallArea:
+    """One small area and its target.
 
     Attributes:
-        kind: ``reassign``, ``remove_small`` or ``fill_hole``.
-        from_id: Class losing the pixels (0 for ``fill_hole``).
-        to_id: Class gaining the pixels (0 for ``remove_small``).
+        kind: ``speck``, ``sliver`` or ``hole``.
+        class_ids: Classes covering the area now (none for a hole).
+        target_id: Class the area should go to; 0 clears it.
+        auto: True for cases 1 and 2 (applied without asking).
         x0: Crop origin column, in image coordinates.
         y0: Crop origin row, in image coordinates.
-        crop: Bool mask of the item inside its bounding box.
-        point: ``(x, y)`` of a pixel inside the item.
+        crop: Bool mask of the area inside its bounding box.
+        point: ``(x, y)`` of a pixel inside the area.
         area: Number of pixels.
-        decision: None while pending, then ``accept`` or ``reject``.
     """
 
     kind: str
-    from_id: int
-    to_id: int
+    class_ids: tuple[int, ...]
+    target_id: int
+    auto: bool
     x0: int
     y0: int
     crop: np.ndarray
     point: tuple[int, int]
     area: int
-    decision: str | None = None
-
-    @property
-    def is_addition(self) -> bool:
-        """True if accepting the item labels pixels (rather than clearing them)."""
-        return self.to_id != 0
 
     def full_mask(self, shape: tuple[int, int]) -> np.ndarray:
-        """The item as a full-image bool mask of ``shape``."""
+        """The area as a full-image bool mask of ``shape``."""
         mask = np.zeros(shape, bool)
-        crop_height, crop_width = self.crop.shape
-        mask[self.y0 : self.y0 + crop_height, self.x0 : self.x0 + crop_width] = (
-            self.crop
-        )
+        height, width = self.crop.shape
+        mask[self.y0 : self.y0 + height, self.x0 : self.x0 + width] = self.crop
         return mask
 
     def contains(self, x: int, y: int) -> bool:
-        """True if image pixel ``(x, y)`` belongs to the item."""
+        """True if image pixel ``(x, y)`` belongs to the area."""
         crop_x, crop_y = x - self.x0, y - self.y0
-        crop_height, crop_width = self.crop.shape
-        if not (0 <= crop_x < crop_width and 0 <= crop_y < crop_height):
+        height, width = self.crop.shape
+        if not (0 <= crop_x < width and 0 <= crop_y < height):
             return False
         return bool(self.crop[crop_y, crop_x])
 
+    def involves(self, class_id: int) -> bool:
+        """True if the area holds ``class_id`` now or would go to it."""
+        return class_id == self.target_id or class_id in self.class_ids
 
-def suggest(
-    composed: np.ndarray, strip: np.ndarray, min_area: int, fill_holes_below: int
-) -> list[CleanupItem]:
-    """Compute the cleanup suggestions for a conflict-free label map.
 
-    Args:
-        composed: H x W uint8 label map (0 unlabelled, 255 strip).
-        strip: H x W bool mask of the ignore strip.
-        min_area: Label components smaller than this are suggested.
-        fill_holes_below: Enclosed unlabelled holes smaller than this are filled.
+@dataclass(frozen=True)
+class Ring:
+    """What the 1-pixel ring around a small area touches.
 
-    Returns:
-        The suggestions, sorted top-to-bottom, then left-to-right.
+    Attributes:
+        classes: Classes on the ring, in id order (a speck's own class left out).
+        is_open: True if the ring also touches unlabelled pixels, the image edge
+            or the ignore strip (the area is not enclosed by its ring classes).
     """
-    items = []
-    class_ids = [int(v) for v in np.unique(composed) if v not in (0, IGNORE_VALUE)]
-    for class_id in class_ids:
-        for x, y, crop, area, enclosed in _small_components(
-            composed, class_id, min_area, strip
-        ):
-            owner = _ring_owner(composed, crop, x, y) if enclosed else None
-            kind = "remove_small" if owner is None else "reassign"
-            items.append(
-                CleanupItem(
-                    kind, class_id, owner or 0, x, y, crop, _point(crop, x, y), area
-                )
-            )
 
-    holes = composed.copy()
-    holes[strip] = IGNORE_VALUE  # strip pixels are never holes
-    for x, y, crop, area, enclosed in _small_components(
-        holes, 0, fill_holes_below, strip
-    ):
-        owner = _ring_owner(composed, crop, x, y) if enclosed else None
-        if owner is not None:
-            items.append(
-                CleanupItem("fill_hole", 0, owner, x, y, crop, _point(crop, x, y), area)
-            )
-
-    items.sort(key=lambda item: (item.point[1], item.point[0]))
-    return items
+    classes: tuple[int, ...]
+    is_open: bool
 
 
-def _small_components(
-    composed: np.ndarray, value: int, max_area: int, strip: np.ndarray
-) -> Iterator[tuple[int, int, np.ndarray, int, bool]]:
-    """Yield the components of ``composed == value`` smaller than ``max_area``.
-
-    Yields:
-        ``(x0, y0, crop, area, enclosed)``: ``crop`` is the component inside its
-        bounding box; ``enclosed`` is False when it touches the image border or
-        the strip.
-    """
-    mask = (composed == value).astype(np.uint8)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        mask, connectivity=8, ltype=cv2.CV_32S
-    )
-    image_height, image_width = composed.shape
-    for index in range(1, count):
-        x, y, width, height, area = (int(v) for v in stats[index])
-        if area >= max_area:
-            continue
-        crop = labels[y : y + height, x : x + width] == index
-        on_border = x == 0 or y == 0 or x + width == image_width
-        on_border = on_border or y + height == image_height
-        below_touches_strip = not on_border and bool(
-            strip[y + height, x : x + width].any()
-        )
-        yield x, y, crop, area, not (on_border or below_touches_strip)
+# A rule gets the ring, the classes covering the area, and a function giving the
+# class with the largest piece touching the area among some candidates. It
+# returns ``(target class, auto)`` (target 0 clears the area), or None to leave
+# the area alone.
+Decision = tuple[int, bool] | None
+Rule = Callable[[Ring, tuple[int, ...], Callable[[tuple[int, ...]], int]], Decision]
 
 
-def _ring_owner(composed: np.ndarray, crop: np.ndarray, x0: int, y0: int) -> int | None:
-    """Return the single label on the 1-pixel ring around a component.
+def _speck_rule(ring: Ring, covering, largest) -> Decision:
+    """A piece of one class: cleared when alone, else joins its neighbours."""
+    if not ring.classes:
+        return 0, True
+    if len(ring.classes) == 1:
+        return ring.classes[0], True
+    return largest(ring.classes), False
 
-    The component must not touch the image border, so the ring is inside the
-    image.
 
-    Args:
-        composed: H x W label map.
-        crop: Component inside its bounding box at ``(x0, y0)``.
-        x0: Crop origin column.
-        y0: Crop origin row.
+def _sliver_rule(ring: Ring, covering, largest) -> Decision:
+    """A conflict area: cleared when alone, else one of its overlapping classes."""
+    if not ring.classes:
+        return 0, True
+    if len(ring.classes) == 1:
+        return ring.classes[0], True
+    return largest(covering), False
 
-    Returns:
-        The surrounding class id, or None if the ring holds several labels,
-        unlabelled pixels or the strip.
-    """
-    padded = np.pad(crop, 1)
-    ring = cv2.dilate(padded.astype(np.uint8), _RING_KERNEL).astype(bool) & ~padded
-    height, width = padded.shape
-    window = composed[y0 - 1 : y0 - 1 + height, x0 - 1 : x0 - 1 + width]
-    values = np.unique(window[ring])
-    if len(values) != 1 or values[0] in (0, IGNORE_VALUE):
+
+def _hole_rule(ring: Ring, covering, largest) -> Decision:
+    """Unlabelled pixels: left alone when no class touches them, else filled."""
+    if not ring.classes:
         return None
-    return int(values[0])
+    if len(ring.classes) == 1:
+        return ring.classes[0], True
+    return largest(ring.classes), False
+
+
+RULES: dict[str, Rule] = {SPECK: _speck_rule, SLIVER: _sliver_rule, HOLE: _hole_rule}
+
+
+def small_areas(layers: LabelLayers, max_area: int) -> list[SmallArea]:
+    """Find every small area of the layers and its target.
+
+    Args:
+        layers: The label layers.
+        max_area: Areas with fewer pixels than this are small; 0 or less finds
+            nothing.
+
+    Returns:
+        The areas, sorted top-to-bottom, then left-to-right.
+    """
+    if max_area <= 0:
+        return []
+    finder = _AreaFinder(layers, max_area)
+    conflicts = layers.conflict_mask()
+    regions = [(SLIVER, None, conflicts)]
+    regions += [(SPECK, cid, mask & ~conflicts) for cid, mask in layers.masks.items()]
+    regions.append((HOLE, None, (finder.coverage == 0) & ~layers.strip))
+    areas = [
+        area
+        for kind, class_id, region in regions
+        for area in finder.areas(kind, class_id, region)
+    ]
+    areas.sort(key=lambda area: (area.point[1], area.point[0]))
+    return areas
+
+
+class _AreaFinder:
+    """Measures small components and decides their targets (one pass)."""
+
+    def __init__(self, layers: LabelLayers, max_area: int):
+        self.layers = layers
+        self.max_area = max_area
+        self.coverage = layers.count()
+        self._pieces: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    def areas(self, kind: str, class_id: int | None, region: np.ndarray):
+        """Yield the small areas of one region mask."""
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            region.astype(np.uint8), connectivity=8, ltype=cv2.CV_32S
+        )
+        height, width = region.shape
+        for index in range(1, count):
+            x, y, w, h, size = (int(v) for v in stats[index])
+            if size >= self.max_area:
+                continue
+            x0, y0 = max(x - 1, 0), max(y - 1, 0)
+            x1, y1 = min(x + w + 1, width), min(y + h + 1, height)
+            window = np.s_[y0:y1, x0:x1]
+            crop = labels[window] == index
+            if self.layers.cleanup_rejects[window][crop].any():
+                continue
+            if kind == SLIVER:
+                involved = tuple(
+                    cid
+                    for cid, mask in self.layers.masks.items()
+                    if mask[window][crop].any()
+                )
+            else:
+                involved = () if class_id is None else (class_id,)
+            on_edge = x == 0 or y == 0 or x + w == width or y + h == height
+            decision = self._target(kind, involved, window, crop, on_edge)
+            if decision is None:
+                continue
+            target_id, auto = decision
+            yield SmallArea(
+                kind,
+                involved,
+                target_id,
+                auto,
+                x0,
+                y0,
+                crop,
+                _point(crop, x0, y0),
+                size,
+            )
+
+    def _target(self, kind, involved, window, crop, on_edge) -> Decision:
+        """Measure the ring of one area and apply the rule of its kind."""
+        layers = self.layers
+        ring_mask = cv2.dilate(crop.astype(np.uint8), _RING_KERNEL).astype(bool)
+        ring_mask &= ~crop
+        own = involved if kind == SPECK else ()
+        if any(layers.masks[cid][window][ring_mask].any() for cid in own):
+            return None  # joined to a larger piece of its class through a conflict
+        ring = Ring(
+            classes=tuple(
+                cid
+                for cid in layers.class_ids
+                if cid not in own and layers.masks[cid][window][ring_mask].any()
+            ),
+            is_open=bool(
+                on_edge
+                or layers.strip[window][ring_mask].any()
+                or (self.coverage[window][ring_mask] == 0).any()
+            ),
+        )
+        touch = crop | ring_mask
+
+        def largest(candidates: tuple[int, ...]) -> int:
+            sizes = {c: self._largest_piece(c, window, touch) for c in candidates}
+            return max(sizes, key=lambda cid: (sizes[cid], -cid))
+
+        return RULES[kind](ring, involved, largest)
+
+    def _largest_piece(self, class_id: int, window, touch: np.ndarray) -> int:
+        """Size of the largest piece of a class inside ``touch`` of ``window``."""
+        if class_id not in self._pieces:
+            self._pieces[class_id] = component_sizes(self.layers.masks[class_id])
+        labels, sizes = self._pieces[class_id]
+        touching = labels[window][touch]
+        touching = touching[touching > 0]
+        return int(sizes[touching].max()) if touching.size else 0
 
 
 def _point(crop: np.ndarray, x0: int, y0: int) -> tuple[int, int]:

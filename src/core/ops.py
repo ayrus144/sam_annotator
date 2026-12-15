@@ -1,8 +1,15 @@
-"""Operation records: the ordered prompt history of one image (metadata ``ops``).
+"""Operation records: the ordered history of one image.
 
-Every committed action is one op. Its ``seq`` is also the provenance value written
-into the layers for the pixels it adds. Phase 3's undo stack pops and pushes ops
-here, so the log always mirrors the active part of the stack.
+Every committed action is one op. Its exact mask change is a ``MaskDiff``
+(``history.py``); both are saved in ``.samat/<stem>.npz`` (see ``ADVANCED.md``).
+
+Op types and their extra fields:
+
+* ``auto_label``: ``label`` ("*" = all classes), ``variant``.
+* ``cleanup_auto``: small areas fixed automatically (no fields).
+* ``cleanup_accept`` / ``cleanup_reject``: suggestions decided (no fields).
+* ``assign``: an area given to one class; ``label`` is that class.
+* ``discard``: an area cleared; ``label`` is the class losing it, "*" for all.
 """
 
 from __future__ import annotations
@@ -11,7 +18,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 ALL_LABELS = "*"
-MAX_SEQ = 65535  # provenance maps are uint16
 
 
 @dataclass
@@ -19,21 +25,23 @@ class Op:
     """One committed action.
 
     Attributes:
-        seq: 1-based position in the log; the provenance value of its pixels.
-        label: Class name, or ``ALL_LABELS`` for ops touching several classes.
-        type: auto_label | text | track | exemplar | point | resolve |
-            relabel | discard | cleanup.
+        seq: 1-based position in the history.
+        type: The op type (see the module docstring).
+        label: Class name, ``ALL_LABELS``, or None for ops without one.
         data: Type-specific fields, stored flat next to the above in JSON.
     """
 
     seq: int
-    label: str
     type: str
+    label: str | None = None
     data: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
-        """Flat JSON object of the op."""
-        return {"seq": self.seq, "label": self.label, "type": self.type, **self.data}
+        """Flat JSON object of the op (None fields left out)."""
+        item: dict[str, Any] = {"seq": self.seq, "type": self.type}
+        if self.label is not None:
+            item["label"] = self.label
+        return {**item, **self.data}
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> Op:
@@ -46,69 +54,8 @@ class Op:
             The op.
 
         Raises:
-            KeyError: If ``seq``, ``label`` or ``type`` is missing.
+            KeyError: If ``seq`` or ``type`` is missing.
         """
         data = dict(item)
-        return cls(
-            int(data.pop("seq")), str(data.pop("label")), str(data.pop("type")), data
-        )
-
-
-class OpLog:
-    """Ordered list of the ops of one image.
-
-    Args:
-        ops: Initial ops, oldest first.
-    """
-
-    def __init__(self, ops: list[Op] | None = None):
-        self.ops: list[Op] = list(ops or [])
-
-    def __len__(self) -> int:
-        return len(self.ops)
-
-    def __iter__(self):
-        return iter(self.ops)
-
-    @property
-    def next_seq(self) -> int:
-        """The seq the next appended op will get."""
-        return (self.ops[-1].seq + 1) if self.ops else 1
-
-    def append(self, label: str, op_type: str, **data: Any) -> Op:
-        """Add a new op at the end.
-
-        Args:
-            label: Class name or ``ALL_LABELS``.
-            op_type: The op type.
-            **data: Type-specific fields.
-
-        Returns:
-            The new op.
-
-        Raises:
-            OverflowError: If the seq would not fit the uint16 provenance maps.
-        """
-        seq = self.next_seq
-        if seq > MAX_SEQ:
-            raise OverflowError("Too many operations on one image")
-        op = Op(seq, label, op_type, data)
-        self.ops.append(op)
-        return op
-
-    def pop(self) -> Op:
-        """Remove and return the newest op.
-
-        Raises:
-            IndexError: If the log is empty.
-        """
-        return self.ops.pop()
-
-    def to_json(self) -> list[dict[str, Any]]:
-        """JSON list of all ops, oldest first."""
-        return [op.to_json() for op in self.ops]
-
-    @classmethod
-    def from_json(cls, items: list[dict[str, Any]]) -> OpLog:
-        """Rebuild a log from ``to_json`` output."""
-        return cls([Op.from_json(item) for item in items])
+        seq, op_type = int(data.pop("seq")), str(data.pop("type"))
+        return cls(seq, op_type, data.pop("label", None), data)

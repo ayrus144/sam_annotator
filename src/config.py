@@ -15,7 +15,7 @@ from pathlib import Path
 from .classes import ClassSet
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_SECTIONS = {"model", "ignore", "defaults", "cleanup", "conflicts", "classes"}
+CONFIG_SECTIONS = {"model", "ignore", "defaults", "cleanup", "classes"}
 # Files the SAM3 weights folder must hold (the HF ``facebook/sam3`` folder).
 MODEL_FILES = (
     "config.json",
@@ -56,10 +56,8 @@ class AppConfig:
         strip_px: Height of the ignored bottom strip.
         det_threshold: Default detection score threshold.
         mask_threshold: Default mask probability threshold.
-        min_area: Components smaller than this are cleanup suggestions.
-        fill_holes_below: Enclosed unlabelled holes smaller than this are filled.
-        auto_resolve_below: After Auto label, conflict areas smaller than this go
-            to the class with the largest adjoining piece (0 = off).
+        small_area_below: Specks, conflict slivers and holes smaller than this
+            are fixed automatically or suggested (0 = off; see ``cleanup.py``).
         classes: Per-class settings keyed by class name.
     """
 
@@ -68,9 +66,7 @@ class AppConfig:
     strip_px: int
     det_threshold: float
     mask_threshold: float
-    min_area: int
-    fill_holes_below: int
-    auto_resolve_below: int
+    small_area_below: int
     classes: dict[str, ClassConfig] = field(default_factory=dict)
 
 
@@ -130,11 +126,7 @@ def parse_config(raw: dict, classes: ClassSet) -> AppConfig:
         strip_px=_count(ignore, "bottom_strip_px", 135, "ignore."),
         det_threshold=det_threshold,
         mask_threshold=mask_threshold,
-        min_area=_count(cleanup, "min_area", 200, "cleanup."),
-        fill_holes_below=_count(cleanup, "fill_holes_below", 200, "cleanup."),
-        auto_resolve_below=_count(
-            sections["conflicts"], "auto_resolve_below", 50, "conflicts."
-        ),
+        small_area_below=_count(cleanup, "small_area_below", 200, "cleanup."),
         classes=_parse_classes(
             sections["classes"], classes, det_threshold, mask_threshold
         ),

@@ -1,17 +1,18 @@
-"""Main window: overview / edit / completion-review modes, navigation, autosave."""
+"""Main window: overview and edit modes, suggestions, undo, navigation, autosave."""
 
 from __future__ import annotations
 
 from enum import Enum
 
 import numpy as np
-from PyQt5.QtCore import QPoint, QPointF, Qt, QTimer
-from PyQt5.QtGui import QCloseEvent, QFont, QKeySequence
+from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PyQt5.QtGui import QCloseEvent, QColor, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QProgressDialog,
@@ -24,15 +25,16 @@ from PyQt5.QtWidgets import (
 
 from ..classes import ClassSet
 from ..config import AppConfig, resource_path
+from ..core.cleanup import HOLE, SLIVER, SPECK, SmallArea
 from ..core.dataset import Dataset
 from ..core.io import Metadata, ensure_classes_copy
-from ..core.masks import component_at
-from ..core.session import CleanupLimits, ImageSession, SessionError
+from ..core.masks import bbox, component_at
+from ..core.session import ImageSession, SessionError
 from .canvas_view import CanvasView
 from .class_panel import ClassPanel
-from .context_menus import cleanup_menu, component_menu, conflict_menu
+from .context_menus import area_menu
 from .help_dialog import show_help
-from .overlay_layer import OverlayRenderer, rgb_qimage
+from .overlay_layer import OverlayRenderer, outline_path, rgb_qimage
 
 PANEL_WIDTH = 300
 STATUS_TEXT = {
@@ -41,24 +43,23 @@ STATUS_TEXT = {
     "complete": "Complete",
 }
 AUTO_LABEL_TIP = "Label every class automatically with SAM3"
+COMPLETE_TIP = "Fix small areas and save the labels (needs 0 conflicts, 0 suggestions)"
 MESSAGE_MS = 8000
 NOTE_MS = 15000
 # Help texts break lines explicitly: wrapped labels get clipped in the stacked pages.
 OVERVIEW_HELP = (
-    "Right-click a hatched area to\nchoose its class, or a label\n"
-    "piece to change or discard it.\nClick a class (or press its\n"
-    "number) to edit it. More: F1."
+    "Right-click a hatched area, a label\npiece or an outlined suggestion\n"
+    "for its options. Right-drag a box\nto select suggestions. Click a\n"
+    "class (or press its number) to\nedit it. More: F1."
 )
 EDIT_HELP = (
-    "Other labels are hidden.\nPrompting tools (points, box, text)\n"
-    "arrive in the next phase."
+    "Other labels are hidden. Right-click\na piece to change its class or\n"
+    "discard it. Prompting tools arrive\nin the next phase."
 )
-REVIEW_HELP = (
-    "Outlines: green = add,\nred = remove, white = accepted,\ndark = rejected.\n"
-    "Right-click an outlined area to\naccept or reject it."
-)
-RELABEL_HELP = "Click the new class in the list\nor press its number.\nEsc cancels."
-ZERO_WIDTH_SPACE = "\u200b"
+SUGGESTION_HELP = "Outlines: green = add, red = clear,\nyellow = selected."
+ADD_COLOR, CLEAR_COLOR = QColor(40, 255, 40), QColor(255, 40, 40)
+SELECTED_COLOR = QColor(255, 230, 0)
+ZERO_WIDTH_SPACE = "​"
 
 
 class Mode(Enum):
@@ -66,8 +67,6 @@ class Mode(Enum):
 
     OVERVIEW = 0
     EDIT = 1
-    REVIEW = 2
-    RELABEL = 3  # choosing the new class of a piece (overview "Change class")
 
 
 class MainWindow(QMainWindow):
@@ -99,15 +98,16 @@ class MainWindow(QMainWindow):
         self.renderer = OverlayRenderer(classes)
         self.session: ImageSession | None = None
         self.mode = Mode.OVERVIEW
-        self.edit_cid: int | None = None
+        self.edit_class_id: int | None = None
         self.model_ready = False
         self.model_error = ""
         self.last_timings: dict[str, float] = {}
-        self._gen = 0
+        self._generation = 0
         self._auto_pending: str | None = None
-        self._blobs: tuple[np.ndarray, int] | None = None
-        self._review_cursor = -1
-        self._relabel: tuple[int, np.ndarray] | None = None  # (class id, piece)
+        self._conflict_areas: tuple[np.ndarray, int] | None = None
+        self._selected: list[SmallArea] = []
+        self._menu_area: np.ndarray | None = None  # outlined while its menu is open
+        self._next_index = -1
         self.loading_dialog: QProgressDialog | None = None
 
         self.setWindowTitle(f"SAMAT - {dataset.root.name}")
@@ -119,32 +119,29 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         """Create the canvas, the side panel and the status bar."""
         self.view = CanvasView(self)
+        self.view.clicked.connect(lambda _pos: self.clear_selection())
         self.view.double_clicked.connect(self._on_double_click)
         self.view.context_requested.connect(self._on_context)
+        self.view.box_drawn.connect(self._on_box)
         self.title_font = QFont()
         self.title_font.setBold(True)
         self.title_font.setPointSize(self.title_font.pointSize() + 2)
 
         self.pages = QStackedWidget()
-        for layout in (
-            self._build_overview_page(),
-            self._build_edit_page(),
-            self._build_review_page(),
-            self._build_relabel_page(),
-        ):
-            self.pages.addWidget(_widget(layout))
+        self.pages.addWidget(_widget(self._build_overview_page()))
+        self.pages.addWidget(_widget(self._build_edit_page()))
         self.class_panel = ClassPanel(self.classes)
-        self.class_panel.class_activated.connect(self.choose_class)
+        self.class_panel.class_activated.connect(self.enter_edit)
 
         self.image_title = QLabel()
         self.image_title.setFont(self.title_font)
         self.image_title.setWordWrap(True)  # long names: see _breakable
         self.image_counter = QLabel()
         self.status_text = QLabel()
-        self.labels_btn = QPushButton("Show labels (Ctrl+H)")
+        self.labels_btn = QPushButton("Toggle labels (Ctrl+H)")
         self.labels_btn.setCheckable(True)
         self.labels_btn.setChecked(True)
-        self.labels_btn.setToolTip("Hide the labels to see the original image")
+        self.labels_btn.setToolTip("Hide or show the labels to see the image")
         self.labels_btn.toggled.connect(self.view.canvas.set_overlay_visible)
         side = QVBoxLayout()
         side.addWidget(self.image_title)
@@ -154,6 +151,7 @@ class MainWindow(QMainWindow):
         side.addWidget(_button("Help (F1)", self.show_help, "Mouse and keyboard"))
         side.addSpacing(8)
         side.addWidget(self.pages)
+        side.addLayout(self._build_suggestion_box())
         side.addWidget(self.labels_btn)
         side.addWidget(QLabel("Classes"))
         side.addWidget(self.class_panel, stretch=1)
@@ -180,7 +178,7 @@ class MainWindow(QMainWindow):
     def _build_overview_page(self) -> QLayout:
         """Auto label, Mark complete and the conflict counter."""
         self.auto_btn = _button("Auto label", self.auto_label, AUTO_LABEL_TIP)
-        self.complete_btn = _button("Mark complete", self.mark_complete)
+        self.complete_btn = _button("Mark complete", self.mark_complete, COMPLETE_TIP)
         self.conflict_hint = QLabel()
         self.conflict_hint.setStyleSheet("color: #b0329b; font-weight: bold;")
         return _column(
@@ -200,38 +198,22 @@ class MainWindow(QMainWindow):
         back = _button("Back to overview", self.back_to_overview, "Esc")
         return _column(self.edit_title, self.incomplete_btn, back, _hint(EDIT_HELP))
 
-    def _build_review_page(self) -> QLayout:
-        """Cleanup review: counter, navigation, bulk decisions, save and cancel."""
-        self.review_count = QLabel()
-        self.review_count.setFont(self.title_font)
+    def _build_suggestion_box(self) -> QLayout:
+        """Suggestion counter and buttons, shared by both modes."""
+        self.suggestion_count = QLabel()
         self.next_item_btn = _button("Show next suggestion", self.show_next_item, "N")
-        self.accept_all_btn = _button(
-            "Accept all remaining", lambda: self.decide_all("accept")
-        )
-        self.reject_all_btn = _button(
-            "Reject all remaining", lambda: self.decide_all("reject")
-        )
-        self.finish_btn = _button("Save labels", self.finish_review)
-        return _column(
-            self.review_count,
-            _hint(REVIEW_HELP),
-            self.next_item_btn,
-            self.accept_all_btn,
-            self.reject_all_btn,
-            self.finish_btn,
-            _button("Cancel", self.cancel_review),
-        )
-
-    def _build_relabel_page(self) -> QLayout:
-        """Change class of a piece: title, hint and Cancel."""
-        self.relabel_title = QLabel()
-        self.relabel_title.setFont(self.title_font)
-        self.relabel_title.setWordWrap(True)
-        return _column(
-            self.relabel_title,
-            _hint(RELABEL_HELP),
-            _button("Cancel", self.cancel_relabel, "Esc"),
-        )
+        self.accept_btn = _button("", lambda: self.decide_suggestions("accept"))
+        self.reject_btn = _button("", lambda: self.decide_suggestions("reject"))
+        self.reject_btn.setToolTip("Keep these areas as they are")
+        decisions = QHBoxLayout()
+        decisions.addWidget(self.accept_btn)
+        decisions.addWidget(self.reject_btn)
+        layout = QVBoxLayout()
+        for widget in (self.suggestion_count, _hint(SUGGESTION_HELP)):
+            layout.addWidget(widget)
+        layout.addWidget(self.next_item_btn)
+        layout.addLayout(decisions)
+        return layout
 
     def _build_status_bar(self) -> None:
         """Busy indicator and model/device label."""
@@ -247,22 +229,24 @@ class MainWindow(QMainWindow):
     def _build_shortcuts(self) -> None:
         """Window-wide keyboard shortcuts."""
         bindings = [
-            ([Qt.Key_Escape], self._on_escape),
-            ([QKeySequence.Save], self.save),
-            ([Qt.Key_Space], self.view.fit),
-            ([Qt.Key_N], self.show_next_item),
-            ([Qt.Key_F1], self.show_help),
-            ([Qt.CTRL + Qt.Key_H], self.labels_btn.toggle),
+            (Qt.Key_Escape, self._on_escape),
+            (QKeySequence.Save, self.save),
+            (Qt.Key_Space, self.view.fit),
+            (Qt.Key_N, self.show_next_item),
+            (Qt.Key_F1, self.show_help),
+            (Qt.CTRL + Qt.Key_H, self.labels_btn.toggle),
+            (Qt.CTRL + Qt.Key_Z, self.undo),
+            (Qt.CTRL + Qt.Key_Y, self.redo),
+            (Qt.CTRL + Qt.SHIFT + Qt.Key_Z, self.redo),
         ]
         for c in self.classes:
             if c.shortcut:
                 key = getattr(Qt, f"Key_{c.shortcut}")
-                bindings.append(([key], lambda cid=c.id: self.choose_class(cid)))
-        for keys, action in bindings:
-            for key in keys:
-                shortcut = QShortcut(QKeySequence(key), self)
-                shortcut.setContext(Qt.WindowShortcut)
-                shortcut.activated.connect(action)
+                bindings.append((key, lambda cid=c.id: self.enter_edit(cid)))
+        for key, action in bindings:
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.activated.connect(action)
 
     # ================================================================== navigation
     def start(self) -> None:
@@ -278,23 +262,26 @@ class MainWindow(QMainWindow):
             stem: The image to open.
         """
         if self.session is not None:
-            if self.mode == Mode.REVIEW:
-                self.session.cancel_completion()
             self.save()
-        self._gen += 1
+        self._generation += 1
         self._auto_pending = None
         self.session = ImageSession.open(
-            self.dataset, self.metadata, self.classes, stem, self.cfg.strip_px
+            self.dataset,
+            self.metadata,
+            self.classes,
+            stem,
+            self.cfg.strip_px,
+            self.cfg.small_area_below,
         )
-        self.mode, self.edit_cid, self._relabel = Mode.OVERVIEW, None, None
-        self._blobs = None
+        self.mode, self.edit_class_id = Mode.OVERVIEW, None
+        self._conflict_areas, self._selected, self._next_index = None, [], -1
         self.view.canvas.set_image(rgb_qimage(self.session.rgb))
         self.view.fit()
         self._refresh()
         self._encode_current()
-        if warning := self.session.warning:
+        if reason := self.session.reset_reason:
             QTimer.singleShot(
-                0, lambda: QMessageBox.warning(self, "Saved work reset", warning)
+                0, lambda: QMessageBox.warning(self, "Saved work reset", reason)
             )
 
     def go(self, step: int) -> None:
@@ -316,8 +303,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Save and stop the worker before closing."""
-        if self.session is not None and self.mode == Mode.REVIEW:
-            self.session.cancel_completion()
         self.save()
         if self.worker is not None:
             self.worker.stop()
@@ -367,7 +352,8 @@ class MainWindow(QMainWindow):
             self.loading_dialog.setLabelText(text)
 
     def _close_loading_dialog(self) -> None:
-        """Close the loading window, if it is open."""
+        """Close the loading window and clear its last stage from the status bar."""
+        self.statusBar().clearMessage()
         if self.loading_dialog is not None:
             self.loading_dialog.close()
             self.loading_dialog.deleteLater()
@@ -415,7 +401,7 @@ class MainWindow(QMainWindow):
         self._auto_pending = session.stem
         self.worker.submit(
             "auto_label",
-            self._gen,
+            self._generation,
             channel="auto",
             key=session.stem,
             rgb=session.rgb,
@@ -429,7 +415,7 @@ class MainWindow(QMainWindow):
             return
         stem = self.session.stem
         self.worker.submit(
-            "encode", self._gen, channel="encode", key=stem, rgb=self.session.rgb
+            "encode", self._generation, channel="encode", key=stem, rgb=self.session.rgb
         )
         next_index = self.dataset.index_of(stem) + 1
         if next_index < len(self.dataset):
@@ -467,17 +453,17 @@ class MainWindow(QMainWindow):
         self.device_label.setText("SAM3 on CPU")
         QMessageBox.information(self, "Switched to CPU", message)
 
-    def _on_job_failed(self, kind: str, gen: int, message: str) -> None:
+    def _on_job_failed(self, kind: str, generation: int, message: str) -> None:
         """Report a failed job of the current generation."""
         if kind == "auto_label":
             self._auto_pending = None
             self._refresh()
-        if gen == self._gen and kind != "encode":
+        if generation == self._generation and kind != "encode":
             QMessageBox.warning(
                 self, "Something went wrong", f"{kind} failed:\n{message}"
             )
 
-    def _on_result(self, kind: str, gen: int, payload: dict) -> None:
+    def _on_result(self, kind: str, generation: int, payload: dict) -> None:
         """Apply a worker result unless it is stale."""
         if "seconds" in payload:
             self.last_timings[kind] = payload["seconds"]
@@ -486,94 +472,74 @@ class MainWindow(QMainWindow):
         if self._auto_pending == payload["key"]:
             self._auto_pending = None
         is_current = (
-            gen == self._gen
+            generation == self._generation
             and self.session is not None
             and payload["key"] == self.session.stem
         )
-        if not is_current or self.mode == Mode.REVIEW:
+        if not is_current:
             return
-        if self.mode == Mode.RELABEL:  # the chosen piece no longer exists
-            self.mode, self._relabel = Mode.OVERVIEW, None
-        resolved = self.session.auto_label(
-            payload["masks"], self.cfg.auto_resolve_below
-        )
-        self._blobs = None
+        self.session.auto_label(payload["masks"])
+        fixed = self.session.cleanup_auto()
+        self._after_change()
         message = f"Auto label finished in {payload['seconds']:.1f} s"
-        if resolved:
-            message += f"; {resolved} small {_plural(resolved, 'conflict')} resolved"
-        self.statusBar().showMessage(message, MESSAGE_MS)
-        self._refresh()
+        self.statusBar().showMessage(message + self._fixed_text(fixed), MESSAGE_MS)
 
     # ================================================================== modes
-    def choose_class(self, class_id: int) -> None:
-        """A class was clicked in the list or its number key pressed.
-
-        While changing the class of a piece it becomes the piece's new class;
-        otherwise the class is edited.
-
-        Args:
-            class_id: The chosen class.
-        """
-        if self.mode == Mode.RELABEL:
-            self.finish_relabel(class_id)
-        else:
-            self.enter_edit(class_id)
-
     def enter_edit(self, class_id: int) -> None:
-        """Edit one class (not during the review or a class change)."""
-        if self.session is None or self.mode in (Mode.REVIEW, Mode.RELABEL):
+        """Edit one class (from the list, its number key or a double-click)."""
+        if self.session is None:
             return
-        self.mode, self.edit_cid = Mode.EDIT, class_id
+        self.mode, self.edit_class_id = Mode.EDIT, class_id
+        self._selected = []
         self._refresh()
 
     def back_to_overview(self) -> None:
-        """Leave edit mode."""
+        """Leave edit mode, fixing small areas automatically."""
         if self.mode != Mode.EDIT:
             return
-        self.mode, self.edit_cid = Mode.OVERVIEW, None
-        self._refresh()
-
-    def start_relabel(self, class_id: int, piece: np.ndarray) -> None:
-        """Outline a piece and wait for its new class (``choose_class``).
-
-        Args:
-            class_id: The piece's current class.
-            piece: H x W bool mask of the piece.
-        """
-        self.mode, self._relabel = Mode.RELABEL, (class_id, piece)
-        self._refresh()
-
-    def finish_relabel(self, new_class_id: int) -> None:
-        """Move the outlined piece to ``new_class_id`` (same class: cancel)."""
-        if self.mode != Mode.RELABEL:
-            return
-        class_id, piece = self._relabel
-        if new_class_id != class_id:
-            self.session.relabel_component(piece, class_id, new_class_id)
-            self._blobs = None
-        self.cancel_relabel()
-
-    def cancel_relabel(self) -> None:
-        """Back to the overview without changing the piece."""
-        if self.mode != Mode.RELABEL:
-            return
-        self.mode, self._relabel = Mode.OVERVIEW, None
-        self._refresh()
+        self.mode, self.edit_class_id = Mode.OVERVIEW, None
+        fixed = self.session.cleanup_auto()
+        self._after_change()
+        if fixed:
+            message = self._fixed_text(fixed).lstrip("; ").capitalize()
+            self.statusBar().showMessage(message, MESSAGE_MS)
 
     def show_help(self) -> None:
         """Show every gesture and shortcut."""
         show_help(self)
 
+    def undo(self) -> None:
+        """Undo the newest op of the image (Ctrl+Z)."""
+        self._undo_step("undo")
+
+    def redo(self) -> None:
+        """Redo the last undone op of the image (Ctrl+Y)."""
+        self._undo_step("redo")
+
+    def _undo_step(self, which: str) -> None:
+        """Run ``undo`` or ``redo`` on the session and say which op it was."""
+        if self.session is None:
+            return
+        op = getattr(self.session, which)()
+        if op is None:
+            self.statusBar().showMessage(f"Nothing to {which}", MESSAGE_MS)
+            return
+        self._after_change()
+        done = f"{which.capitalize()}: {op.type.replace('_', ' ')}"
+        self.statusBar().showMessage(done, MESSAGE_MS)
+
     def _on_escape(self) -> None:
-        """Esc: cancel a class change, or leave edit mode."""
-        self.cancel_relabel()
-        self.back_to_overview()
+        """Esc: clear the selection, else leave edit mode."""
+        if self._selected:
+            self.clear_selection()
+        else:
+            self.back_to_overview()
 
     def _on_incomplete_toggled(self, flag: bool) -> None:
         """Mark incomplete button: store the flag of the edited class."""
-        if self.session is None or self.edit_cid is None:
+        if self.session is None or self.edit_class_id is None:
             return
-        name = self.classes.by_id(self.edit_cid).name
+        name = self.classes.by_id(self.edit_class_id).name
         if (name in self.session.incomplete) != flag:
             self.session.set_incomplete(name, flag)
             self._refresh()
@@ -584,65 +550,107 @@ class MainWindow(QMainWindow):
         pixel = self._pixel(pos)
         if pixel is None or self.mode != Mode.OVERVIEW:
             return
-        x, y = pixel
-        hits = [cid for cid, layer in self.session.layers.maps.items() if layer[y, x]]
-        if hits:
+        if hits := self.session.layers.classes_at(*pixel):
             self.enter_edit(hits[-1])
 
     def _on_context(self, pos: QPointF, global_pos: QPoint) -> None:
-        """Right click: resolve a conflict (overview) or decide an item (review)."""
+        """Right click: the menu of the suggestion, conflict area or piece there."""
         pixel = self._pixel(pos)
         if pixel is None:
             return
-        if self.mode == Mode.OVERVIEW:
-            self._resolve_at(*pixel, global_pos)
-        elif self.mode == Mode.REVIEW:
-            self._decide_at(*pixel, global_pos)
-
-    def _resolve_at(self, x: int, y: int, global_pos: QPoint) -> None:
-        """Conflict area under ``(x, y)``: ask which class keeps it; else the piece."""
-        blob_labels, count = self._conflicts()
-        if not count or not blob_labels[y, x]:
-            self._piece_at(x, y, global_pos)
+        x, y = pixel
+        suggestion = next((a for a in self._suggestions() if a.contains(x, y)), None)
+        if suggestion is not None:
+            self._suggestion_menu(suggestion, global_pos)
             return
-        blob = blob_labels == blob_labels[y, x]
-        involved = [self.classes.by_id(c) for c in self.session.layers.classes_in(blob)]
-        action = conflict_menu(self, involved).exec_(global_pos)
-        if action and action.data():
-            self.session.resolve(blob, action.data()[1])
-            self._blobs = None
-            self._refresh()
+        areas, count = self._conflicts()
+        if self.mode == Mode.OVERVIEW and count and areas[y, x]:
+            self._conflict_menu(areas == areas[y, x], global_pos)
+            return
+        self._piece_menu(x, y, global_pos)
 
-    def _piece_at(self, x: int, y: int, global_pos: QPoint) -> None:
-        """Offer to change the class of, or discard, the label piece at a pixel."""
+    def _suggestion_menu(self, area: SmallArea, global_pos: QPoint) -> None:
+        """Accept / Reject / Change class / Discard for one suggestion."""
+        target = self.classes.by_id(area.target_id).name if area.target_id else ""
+        menu = area_menu(
+            self,
+            self._describe(area),
+            self.classes,
+            accept_text=f"Accept: {target}" if target else "Accept: clear it",
+            can_discard=area.kind != HOLE,
+        )
+        self._run_menu(menu, area.full_mask(self.session.shape), global_pos, [area])
+
+    def _conflict_menu(self, area: np.ndarray, global_pos: QPoint) -> None:
+        """The overlapping classes, Change class and Discard for a conflict area."""
+        involved = [self.classes.by_id(c) for c in self.session.layers.classes_in(area)]
+        header = f"Conflict area ({int(np.count_nonzero(area))} px) belongs to..."
+        menu = area_menu(self, header, self.classes, choices=involved)
+        self._run_menu(menu, area, global_pos)
+
+    def _piece_menu(self, x: int, y: int, global_pos: QPoint) -> None:
+        """Change class / Discard for the piece of a class at ``(x, y)``."""
         layers = self.session.layers
-        hits = [cid for cid, layer in layers.maps.items() if layer[y, x]]
-        if not hits:
+        if self.mode == Mode.EDIT:
+            in_edited = layers.mask(self.edit_class_id)[y, x]
+            class_id = self.edit_class_id if in_edited else 0
+        else:
+            class_id = next(iter(layers.classes_at(x, y)), 0)
+        if not class_id:
             return
-        class_id = hits[0]  # not a conflict pixel, so the only class there
         piece = component_at(layers.mask(class_id), x, y)
-        area = int(np.count_nonzero(piece))
         owner = self.classes.by_id(class_id)
-        action = component_menu(self, owner, area).exec_(global_pos)
-        if not (action and action.data()):
+        header = f"{owner.name} piece ({int(np.count_nonzero(piece))} px)"
+        self._run_menu(
+            area_menu(self, header, self.classes), piece, global_pos, class_id=class_id
+        )
+
+    def _run_menu(
+        self,
+        menu: QMenu,
+        area: np.ndarray,
+        global_pos: QPoint,
+        suggestions: list[SmallArea] = (),
+        class_id: int | None = None,
+    ) -> None:
+        """Show a menu with its area outlined, then apply the chosen action.
+
+        Args:
+            menu: The menu (see ``area_menu``).
+            area: H x W bool mask the menu acts on.
+            global_pos: Where to open the menu.
+            suggestions: The suggestion(s) behind the area, for Accept / Reject.
+            class_id: For Discard: the only class losing the area (None = all).
+        """
+        self._menu_area = area
+        self._refresh_outlines()
+        action = menu.exec_(global_pos)
+        self._menu_area = None
+        choice = action.data() if action is not None else None
+        if not choice:
+            self._refresh_outlines()
             return
-        if action.data()[1] == "change":
-            self.start_relabel(class_id, piece)
+        if choice[0] == "assign":
+            self.session.assign(area, choice[1])
+        elif choice[0] == "discard":
+            self.session.discard(area, class_id)
+        else:
+            self.session.decide(list(suggestions), choice[0])
+        self._after_change()
+
+    def _on_box(self, rect: QRectF) -> None:
+        """Right-drag box (overview): select the suggestions inside it."""
+        if self.mode != Mode.OVERVIEW or self.session is None:
             return
-        self.session.discard_component(piece, class_id)
-        self._blobs = None
+        self._selected = [
+            area for area in self._suggestions() if rect.contains(QPointF(*area.point))
+        ]
         self._refresh()
 
-    def _decide_at(self, x: int, y: int, global_pos: QPoint) -> None:
-        """Ask to accept or reject the review item under ``(x, y)``."""
-        item = next((it for it in self.session.review if it.contains(x, y)), None)
-        if item is None:
-            return
-        source = self.classes.by_id(item.from_id) if item.from_id else None
-        target = self.classes.by_id(item.to_id) if item.to_id else None
-        action = cleanup_menu(self, item, source, target).exec_(global_pos)
-        if action and action.data():
-            self.session.decide(item, action.data()[1])
+    def clear_selection(self) -> None:
+        """Forget the box selection."""
+        if self._selected:
+            self._selected = []
             self._refresh()
 
     def _pixel(self, pos: QPointF) -> tuple[int, int] | None:
@@ -655,88 +663,88 @@ class MainWindow(QMainWindow):
 
     def _conflicts(self) -> tuple[np.ndarray, int]:
         """Cached conflict areas of the current image."""
-        if self._blobs is None:
-            self._blobs = self.session.conflicts()
-        return self._blobs
+        if self._conflict_areas is None:
+            self._conflict_areas = self.session.conflicts()
+        return self._conflict_areas
+
+    # ================================================================== suggestions
+    def _suggestions(self) -> list[SmallArea]:
+        """The suggestions shown in the current mode."""
+        suggestions = self.session.suggestions
+        if self.mode == Mode.EDIT:
+            return [area for area in suggestions if area.involves(self.edit_class_id)]
+        return suggestions
+
+    def decide_suggestions(self, decision: str) -> None:
+        """Accept or reject the selected suggestions, else every one shown."""
+        areas = self._selected or self._suggestions()
+        if self.session is not None and self.session.decide(areas, decision):
+            self._after_change()
+
+    def show_next_item(self) -> None:
+        """Zoom to the next suggestion."""
+        suggestions = self._suggestions() if self.session else []
+        if not suggestions:
+            return
+        self._next_index = (self._next_index + 1) % len(suggestions)
+        area = suggestions[self._next_index]
+        zoom = max(2.0, min(8.0, 40 / max(area.crop.shape)))
+        self.view.center_on_image_point(*area.point, min_zoom=zoom)
+
+    def _describe(self, area: SmallArea) -> str:
+        """Menu header of a suggestion."""
+        names = ", ".join(self.classes.by_id(cid).name for cid in area.class_ids)
+        text = {
+            SPECK: f"Small {names} piece",
+            SLIVER: f"Small overlap of {names}",
+            HOLE: "Small unlabelled hole",
+        }[area.kind]
+        return f"{text} ({area.area} px)"
+
+    @staticmethod
+    def _fixed_text(fixed: int) -> str:
+        """Status text for small areas fixed automatically."""
+        if not fixed:
+            return ""
+        return f"; {fixed} small {_plural(fixed, 'area')} fixed automatically"
 
     # ================================================================== completion
     def mark_complete(self) -> None:
-        """Start the cleanup review (or save at once when there is nothing)."""
-        session = self.session
-        if session is None or self.mode != Mode.OVERVIEW:
+        """Fix small areas, then write the label PNG if nothing is left."""
+        if self.session is None:
             return
-        limits = CleanupLimits(self.cfg.min_area, self.cfg.fill_holes_below)
         try:
-            items = session.start_completion(limits)
+            label_path = self.session.complete()
         except SessionError as exc:
+            self._after_change()
             QMessageBox.information(self, "Not yet", str(exc))
             return
-        if not items:
-            self.finish_review()
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not save", str(exc))
             return
-        self.mode = Mode.REVIEW
-        self._review_cursor = -1
-        self._refresh()
-        self.show_next_item()
-
-    def show_next_item(self) -> None:
-        """Zoom to the next pending review item (or the next item if none)."""
-        review = self.session.review if self.session else None
-        if self.mode != Mode.REVIEW or not review:
-            return
-        count = len(review)
-        order = [(self._review_cursor + k) % count for k in range(1, count + 1)]
-        pending = [i for i in order if review[i].decision is None]
-        self._review_cursor = (pending or order)[0]
-        item = review[self._review_cursor]
-        zoom = max(2.0, min(8.0, 40 / max(item.crop.shape)))
-        self.view.center_on_image_point(*item.point, min_zoom=zoom)
-
-    def decide_all(self, decision: str) -> None:
-        """Accept or reject every pending review item."""
-        if self.mode == Mode.REVIEW and self.session.decide_all_pending(decision):
-            self._refresh()
-
-    def finish_review(self) -> None:
-        """Apply the decisions and write the label PNG."""
-        try:
-            label_path = self.session.finish_completion()
-        except (SessionError, OSError) as exc:
-            QMessageBox.warning(self, "Cannot save yet", str(exc))
-            return
-        self.mode = Mode.OVERVIEW
-        self._blobs = None
-        self.view.fit()
+        self._after_change()
         self.statusBar().showMessage(
             f"Saved {self.dataset.relpath(label_path)}", MESSAGE_MS
         )
-        self._refresh()
-
-    def cancel_review(self) -> None:
-        """Close the review without applying anything."""
-        if self.mode != Mode.REVIEW:
-            return
-        self.session.cancel_completion()
-        self.mode = Mode.OVERVIEW
-        self.view.fit()
-        self._refresh()
 
     def _confirm(self, title: str, question: str) -> bool:
         """Yes/No dialog."""
         return QMessageBox.question(self, title, question) == QMessageBox.Yes
 
     # ================================================================== refresh
+    def _after_change(self) -> None:
+        """The masks changed: drop the caches and the selection, then redraw."""
+        self._conflict_areas, self._selected = None, []
+        self._refresh()
+
     def _refresh(self) -> None:
         """Redraw the overlay and update every widget to the current state."""
         session = self.session
         if session is None:
             return
-        review = session.review if self.mode == Mode.REVIEW else None
-        selected = self.edit_cid if self.mode == Mode.EDIT else None
-        highlight = self._relabel[1] if self.mode == Mode.RELABEL else None
-        self.view.canvas.set_overlay(
-            self.renderer.render(session.layers, selected, review, highlight)
-        )
+        selected = self.edit_class_id if self.mode == Mode.EDIT else None
+        self.view.canvas.set_overlay(self.renderer.render(session.layers, selected))
+        self._refresh_outlines()
         index = self.dataset.index_of(session.stem)
         self.image_title.setText(_breakable(session.stem))
         self.image_title.setToolTip(session.stem)
@@ -745,16 +753,44 @@ class MainWindow(QMainWindow):
         self.prev_btn.setEnabled(index > 0)
         self.next_btn.setEnabled(index < len(self.dataset) - 1)
         self.pages.setCurrentIndex(self.mode.value)
-        areas = {cid: int(layer.any()) for cid, layer in session.layers.maps.items()}
-        self.class_panel.set_state(session.incomplete, areas)
-        self.class_panel.select_class(self.edit_cid)
-        refresh_page = {
-            Mode.OVERVIEW: self._refresh_overview,
-            Mode.EDIT: self._refresh_edit,
-            Mode.REVIEW: self._refresh_review,
-            Mode.RELABEL: self._refresh_relabel,
-        }[self.mode]
-        refresh_page()
+        has_pixels = {
+            cid: not session.layers.is_empty(cid) for cid in session.layers.masks
+        }
+        self.class_panel.set_state(session.incomplete, has_pixels)
+        self.class_panel.select_class(self.edit_class_id)
+        self._refresh_suggestion_box()
+        if self.mode == Mode.OVERVIEW:
+            self._refresh_overview()
+        else:
+            self._refresh_edit()
+
+    def _refresh_outlines(self) -> None:
+        """Outline the suggestions, the selection and the area of an open menu."""
+        selected = {id(area) for area in self._selected}
+        outlines = []
+        for area in self._suggestions():
+            if id(area) in selected:
+                color = SELECTED_COLOR
+            else:
+                color = ADD_COLOR if area.target_id else CLEAR_COLOR
+            outlines.append((outline_path(area.crop, area.x0, area.y0), color))
+        if self._menu_area is not None and (box := bbox(self._menu_area)) is not None:
+            x1, y1, x2, y2 = box
+            crop = self._menu_area[y1:y2, x1:x2]
+            outlines.append((outline_path(crop, x1, y1), SELECTED_COLOR))
+        self.view.canvas.set_outlines(outlines)
+
+    def _refresh_suggestion_box(self) -> None:
+        """Suggestion counter and the Accept / Reject buttons."""
+        count = len(self._suggestions())
+        self.suggestion_count.setText(
+            f"{count} {_plural(count, 'suggestion')}" if count else "No suggestions"
+        )
+        which = f"selected ({len(self._selected)})" if self._selected else "all"
+        self.accept_btn.setText(f"Accept {which}")
+        self.reject_btn.setText(f"Reject {which}")
+        for button in (self.accept_btn, self.reject_btn, self.next_item_btn):
+            button.setEnabled(count > 0)
 
     def _refresh_overview(self) -> None:
         """Conflict counter, Mark complete and Auto label states."""
@@ -763,40 +799,18 @@ class MainWindow(QMainWindow):
             f"{conflicts} {_plural(conflicts, 'conflict')} left" if conflicts else ""
         )
         auto_running = self._auto_pending is not None
-        self.complete_btn.setEnabled(conflicts == 0 and not auto_running)
-        self.complete_btn.setToolTip(
-            "Resolve all conflicts first"
-            if conflicts
-            else "Review cleanup suggestions and save"
-        )
+        self.complete_btn.setEnabled(not auto_running)
         self.auto_btn.setEnabled(self.model_ready and not auto_running)
         self.auto_btn.setText("Auto labelling..." if auto_running else "Auto label")
         self.auto_btn.setToolTip(self.model_error or AUTO_LABEL_TIP)
 
     def _refresh_edit(self) -> None:
         """Edited class title and its incomplete flag."""
-        edited = self.classes.by_id(self.edit_cid)
+        edited = self.classes.by_id(self.edit_class_id)
         self.edit_title.setText(f"Editing: {edited.name}")
         self.incomplete_btn.blockSignals(True)
         self.incomplete_btn.setChecked(edited.name in self.session.incomplete)
         self.incomplete_btn.blockSignals(False)
-
-    def _refresh_relabel(self) -> None:
-        """Title naming the piece's current class."""
-        name = self.classes.by_id(self._relabel[0]).name
-        self.relabel_title.setText(f"Change class of the {name} piece")
-
-    def _refresh_review(self) -> None:
-        """Pending counter and button states."""
-        left = self.session.pending_count()
-        self.review_count.setText(
-            f"{left} {_plural(left, 'suggestion')} left"
-            if left
-            else "All suggestions decided"
-        )
-        self.finish_btn.setEnabled(left == 0)
-        self.accept_all_btn.setEnabled(left > 0)
-        self.reject_all_btn.setEnabled(left > 0)
 
 
 def _button(text: str, on_click, tooltip: str = "") -> QPushButton:

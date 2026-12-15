@@ -1,4 +1,4 @@
-"""Persistence: palette PNG, ``.samat/<stem>.npz`` working state, ``metadata.json``.
+"""Persistence: palette PNG, ``.samat/<stem>.npz`` image record, ``metadata.json``.
 
 Every write goes to a temporary file in the same folder and is moved into place
 with ``os.replace``, so a crash mid-write never leaves a truncated file behind.
@@ -19,10 +19,10 @@ import numpy as np
 from PIL import Image
 
 from ..classes import IGNORE_VALUE
+from .history import MaskDiff
+from .ops import Op
 
-METADATA_VERSION = 1
-STATE_VERSION = 1
-STATE_META_KEY = "__meta__"
+CURRENT_PREFIX = "current/"
 
 
 # ---------------------------------------------------------------------- atomic writes
@@ -97,46 +97,50 @@ def save_label_png(path: Path, composed: np.ndarray, palette: list[int]) -> None
         image.save(file, format="PNG", optimize=False)
 
 
-# ---------------------------------------------------------------------- working state
-def save_state(
-    path: Path,
-    arrays: dict[str, np.ndarray],
-    shape: tuple[int, int],
-    strip_px: int,
-    image_sha1: str,
+# ---------------------------------------------------------------------- image state
+def save_image_state(
+    path: Path, entries: list[tuple[Op, MaskDiff]], current: dict[str, np.ndarray]
 ) -> None:
-    """Write the working state of one image as a compressed npz.
+    """Write the full record of one image as a compressed npz.
+
+    Keys: ``ops`` (a JSON list of the op records, each with
+    the ``bbox`` of its diff); ``op<seq>/add/<mask>`` and ``op<seq>/remove/<mask>``
+    (bool crops of that bbox); ``current/<mask>`` (the masks that have pixels).
 
     Args:
         path: Destination ``.npz``.
-        arrays: Named layer arrays.
-        shape: Image ``(height, width)``.
-        strip_px: Height of the ignore strip.
-        image_sha1: Digest of the image file, to detect later changes.
+        entries: Committed ``(op, diff)`` pairs, oldest first.
+        current: The current masks by name.
 
     Raises:
         OSError: If the file cannot be written.
     """
-    meta = {
-        "version": STATE_VERSION,
-        "height": shape[0],
-        "width": shape[1],
-        "strip_px": strip_px,
-        "image_sha1": image_sha1,
-    }
-    meta_bytes = np.frombuffer(json.dumps(meta).encode(), np.uint8)
+    records, arrays = [], {}
+    for op, diff in entries:
+        record = op.to_json()
+        if diff.box is not None:
+            record["bbox"] = list(diff.box)
+        records.append(record)
+        for change, crops in (("add", diff.added), ("remove", diff.removed)):
+            for name, crop in crops.items():
+                arrays[f"{_op_prefix(op.seq)}/{change}/{name}"] = crop
+    for name, mask in current.items():
+        if mask.any():
+            arrays[f"{CURRENT_PREFIX}{name}"] = mask
     with atomic_open(path, "wb") as file:
-        np.savez_compressed(file, **{STATE_META_KEY: meta_bytes}, **arrays)
+        np.savez_compressed(file, ops=np.array(json.dumps(records)), **arrays)
 
 
-def load_state(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]] | None:
-    """Read a working state written by ``save_state``.
+def load_image_state(
+    path: Path,
+) -> tuple[list[tuple[Op, MaskDiff]], dict[str, np.ndarray]] | None:
+    """Read a record written by ``save_image_state``.
 
     Args:
         path: The ``.npz`` file.
 
     Returns:
-        ``(meta, arrays)``, or None if the file does not exist.
+        ``(entries, current)``, or None if the file does not exist.
 
     Raises:
         Exception: Any numpy/zip/JSON error for a corrupt file.
@@ -144,9 +148,28 @@ def load_state(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]] | Non
     if not Path(path).is_file():
         return None
     with np.load(path, allow_pickle=False) as archive:
-        meta = json.loads(bytes(archive[STATE_META_KEY]).decode())
-        arrays = {k: archive[k] for k in archive.files if k != STATE_META_KEY}
-    return meta, arrays
+        diffs: dict[str, MaskDiff] = {}
+        current = {}
+        for key in archive.files:
+            if key.startswith(CURRENT_PREFIX):
+                current[key.removeprefix(CURRENT_PREFIX)] = archive[key]
+            elif "/" in key:  # op<seq>/<add|remove>/<mask>
+                prefix, change, name = key.split("/", 2)
+                diff = diffs.setdefault(prefix, MaskDiff())
+                (diff.added if change == "add" else diff.removed)[name] = archive[key]
+        entries = []
+        for record in json.loads(archive["ops"].item()):
+            box = record.pop("bbox", None)
+            op = Op.from_json(record)
+            diff = diffs.get(_op_prefix(op.seq), MaskDiff())
+            diff.box = tuple(box) if box else None
+            entries.append((op, diff))
+    return entries, current
+
+
+def _op_prefix(seq: int) -> str:
+    """Key prefix of an op's arrays, e.g. ``op000003``."""
+    return f"op{seq:06d}"
 
 
 # ---------------------------------------------------------------------- metadata.json
@@ -161,7 +184,6 @@ class Metadata:
     def __init__(self, path: Path, data: dict[str, Any] | None = None):
         self.path = Path(path)
         self.data = data or {
-            "version": METADATA_VERSION,
             "model": {},
             "ignore": {},
             "images": {},
@@ -179,15 +201,15 @@ class Metadata:
             The metadata document.
 
         Raises:
-            ValueError: If the file is not valid JSON or has another version.
+            ValueError: If the file is not a JSON object.
             OSError: If the file cannot be read.
         """
         path = Path(path)
         if not path.is_file():
             return cls(path)
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("version") != METADATA_VERSION:
-            raise ValueError(f"Unsupported metadata.json version in {path}")
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} does not hold a JSON object")
         return cls(path, data)
 
     def save(self) -> None:
@@ -214,6 +236,10 @@ class Metadata:
     def put_image(self, stem: str, record: dict[str, Any]) -> None:
         """Replace the record of one image (written on the next ``save``)."""
         self.data["images"][stem] = record
+
+    def drop_image(self, stem: str) -> None:
+        """Forget the record of one image (written on the next ``save``)."""
+        self.data["images"].pop(stem, None)
 
 
 def ensure_classes_copy(source: Path, destination: Path) -> None:

@@ -1,21 +1,32 @@
-"""One open image: layers, op log, metadata record and completion review. No Qt."""
+"""One open image: masks, op history, small-area suggestions, metadata. No Qt."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from ..classes import ClassSet
-from .cleanup import CleanupItem, suggest
-from .dataset import Dataset, file_sha1, load_rgb
-from .io import Metadata, load_state, now_iso, save_label_png, save_state
+from .cleanup import SmallArea, small_areas
+from .dataset import Dataset, image_phash, load_rgb
+from .history import History, MaskDiff
+from .io import (
+    Metadata,
+    load_image_state,
+    now_iso,
+    save_image_state,
+    save_label_png,
+)
 from .layers import LabelLayers
-from .masks import representative_point
-from .ops import ALL_LABELS, Op, OpLog
+from .masks import bbox
+from .ops import ALL_LABELS, Op
 
-DECISIONS = ("accept", "reject")
+DECISIONS = {"accept": "cleanup_accept", "reject": "cleanup_reject"}
+MAX_CLEANUP_PASSES = 5
 
 
 class SessionError(RuntimeError):
@@ -23,23 +34,12 @@ class SessionError(RuntimeError):
 
 
 @dataclass
-class CleanupLimits:
-    """Size limits of the completion cleanup.
-
-    Attributes:
-        min_area: Label components smaller than this are suggested.
-        fill_holes_below: Enclosed unlabelled holes smaller than this are filled.
-    """
-
-    min_area: int
-    fill_holes_below: int
-
-
-@dataclass
 class ImageSession:
     """The editable state of one image.
 
-    Create it with ``open``. Every edit marks it dirty; ``save`` persists it.
+    Create it with ``open``. Every change of the masks is an op committed
+    through ``_commit``, so it can be undone and is saved with its exact mask
+    change. ``save`` persists the session.
 
     Attributes:
         dataset: The dataset the image belongs to.
@@ -47,14 +47,14 @@ class ImageSession:
         classes: The class set.
         stem: The image stem.
         rgb: H x W x 3 uint8 image.
-        sha1: Digest of the image file.
-        layers: Per-class provenance layers.
-        ops: Op log of the image.
+        phash: Perceptual hash of the image.
+        layers: Per-class masks.
+        history: Committed ops with their mask changes, and the redo stack.
+        small_area_below: Size limit of small areas (0 = none).
         status: ``new``, ``in_progress`` or ``complete``.
         incomplete: Names of the classes the user marked incomplete.
-        review: Cleanup suggestions while a completion review is open, else None.
         dirty: True if there are unsaved changes.
-        warning: Message for the user when saved work had to be reset.
+        reset_reason: Message for the user when saved work had to be reset.
     """
 
     dataset: Dataset
@@ -62,14 +62,15 @@ class ImageSession:
     classes: ClassSet
     stem: str
     rgb: np.ndarray
-    sha1: str
+    phash: str
     layers: LabelLayers
-    ops: OpLog
+    history: History
+    small_area_below: int = 0
     status: str = "new"
     incomplete: set[str] = field(default_factory=set)
-    review: list[CleanupItem] | None = None
     dirty: bool = False
-    warning: str = ""
+    reset_reason: str = ""
+    _areas: list[SmallArea] | None = field(default=None, repr=False)
 
     # ------------------------------------------------------------------ open / save
     @classmethod
@@ -80,11 +81,12 @@ class ImageSession:
         classes: ClassSet,
         stem: str,
         strip_px: int,
+        small_area_below: int = 0,
     ) -> ImageSession:
         """Load an image and its saved work.
 
-        Saved work is reset (with ``warning`` set) when the state file is corrupt
-        or the image changed on disk since it was saved.
+        Saved work is reset (with ``reset_reason`` set) when its file is corrupt
+        or when the image changed since it was saved.
 
         Args:
             dataset: The dataset.
@@ -92,6 +94,7 @@ class ImageSession:
             classes: The class set.
             stem: The image to open.
             strip_px: Height of the ignore strip.
+            small_area_below: Size limit of small areas (0 = none).
 
         Returns:
             The session.
@@ -100,14 +103,13 @@ class ImageSession:
             KeyError: If ``stem`` is not in the dataset.
             OSError: If the image cannot be read.
         """
-        path = dataset.image_path(stem)
-        rgb = load_rgb(path)
-        sha1 = file_sha1(path)
+        rgb = load_rgb(dataset.image_path(stem))
+        phash = image_phash(rgb)
         record = metadata.image(stem) or {}
-        layers, ops, warning = _load_saved_work(
-            dataset, classes, stem, record, rgb.shape[:2], sha1, strip_px
+        layers, history, reason = _load_saved_work(
+            dataset, classes, stem, record, rgb.shape[:2], phash, strip_px
         )
-        if warning:
+        if reason:
             status, incomplete = "in_progress", set()
         else:
             status = record.get("status", "new")
@@ -118,13 +120,14 @@ class ImageSession:
             classes,
             stem,
             rgb,
-            sha1,
+            phash,
             layers,
-            ops,
+            history,
+            small_area_below,
             status,
             incomplete,
-            dirty=bool(warning),
-            warning=warning,
+            dirty=bool(reason),
+            reset_reason=reason,
         )
 
     @property
@@ -132,173 +135,111 @@ class ImageSession:
         """Image ``(height, width)``."""
         return self.layers.shape
 
+    @property
+    def ops(self) -> list[Op]:
+        """The committed ops, oldest first."""
+        return self.history.ops
+
     def save(self) -> None:
-        """Write the state npz (if there is anything to keep) and the metadata.
+        """Write the image record npz and the metadata, if anything changed.
+
+        An image without work has no record: its npz is removed.
 
         Raises:
             OSError: If a file cannot be written.
         """
         if not self.dirty:
             return
-        if self._has_content():
-            names = {c.id: c.name for c in self.classes}
-            save_state(
-                self.dataset.state_path(self.stem),
-                self.layers.to_arrays(names),
-                self.shape,
-                self.layers.strip_px,
-                self.sha1,
-            )
+        state_path = self.dataset.state_path(self.stem)
+        if self._has_work():
+            save_image_state(state_path, self.history.entries, self._named_masks())
             if self.status == "new":
                 self.status = "in_progress"
             self.metadata.put_image(self.stem, self._record())
+        else:
+            state_path.unlink(missing_ok=True)
+            self.metadata.drop_image(self.stem)
         self.metadata.save()
         self.dirty = False
 
-    def _has_content(self) -> bool:
+    def _has_work(self) -> bool:
         """True if there is work worth saving."""
-        return bool(
-            not self.layers.is_empty()
-            or len(self.ops)
-            or self.incomplete
-            or self.status == "complete"
-        )
+        return bool(len(self.history) or self.incomplete or self.status == "complete")
 
     def _record(self) -> dict:
-        """The metadata record of the image."""
+        """The overview record of the image in ``metadata.json``."""
         height, width = self.shape
-        labels = {}
-        for c in self.classes:
-            area = self.layers.area(c.id)
-            touching = [op.seq for op in self.ops if _op_touches(op, c.name)]
-            if area or touching:
-                labels[c.name] = {"class_id": c.id, "area_px": area, "ops": touching}
         return {
             "image": self.dataset.relpath(self.dataset.image_path(self.stem)),
             "width": width,
             "height": height,
-            "image_sha1": self.sha1,
+            "image_phash": self.phash,
             "status": self.status,
             "updated": now_iso(),
             "incomplete_labels": sorted(
                 self.incomplete, key=lambda name: self.classes.by_name(name).id
             ),
-            "ops": self.ops.to_json(),
-            "labels": labels,
+            "op_count": len(self.history),
+            "classes": [c.name for c in self.classes if not self.layers.is_empty(c.id)],
         }
 
-    # ------------------------------------------------------------------ edits
-    def auto_label(
-        self, masks: dict[str, np.ndarray], auto_resolve_below: int = 0
-    ) -> int:
-        """Replace the layers of the given classes with their masks, as one op.
+    def _named_masks(self) -> dict[str, np.ndarray]:
+        """The live masks by name (classes and ``cleanup_rejects``)."""
+        return self.layers.named_masks({c.id: c.name for c in self.classes})
 
-        Conflict slivers smaller than ``auto_resolve_below`` are then resolved
-        (see ``LabelLayers.resolve_small_conflicts``); their number is stored in
-        the op as ``resolved_slivers``.
+    # ------------------------------------------------------------------ edits
+    def auto_label(self, masks: dict[str, np.ndarray]) -> Op:
+        """Replace the masks of the given classes, as one ``auto_label`` op.
 
         Args:
             masks: H x W bool mask by class name.
-            auto_resolve_below: Size limit of the slivers to resolve (0 = none).
 
         Returns:
-            Number of slivers resolved.
-
-        Raises:
-            SessionError: If a completion review is open.
+            The op.
         """
-        self._check_not_reviewing()
-        found = [name for name, mask in masks.items() if mask.any()]
-        op = self.ops.append(ALL_LABELS, "auto_label", variant="objects", labels=found)
-        for name, mask in masks.items():
-            self.layers.replace(self.classes.by_name(name).id, mask, op.seq)
-        resolved = self.layers.resolve_small_conflicts(auto_resolve_below)
-        op.data["resolved_slivers"] = resolved
-        self._touch()
-        return resolved
 
-    def conflicts(self) -> tuple[np.ndarray, int]:
-        """Conflict areas: ``(int32 label image, number of areas)``."""
-        return self.layers.conflict_blobs()
+        def edit():
+            for name, mask in masks.items():
+                self.layers.replace(self.classes.by_name(name).id, mask)
 
-    def resolve(self, blob: np.ndarray, winner: str) -> None:
-        """Keep the pixels of a conflict area only in ``winner``.
+        height, width = self.shape
+        return self._commit(
+            "auto_label", ALL_LABELS, (0, 0, width, height), edit, variant="objects"
+        )
+
+    def assign(self, area: np.ndarray, class_id: int) -> Op:
+        """Give an area to one class only (an ``assign`` op).
+
+        Used for a conflict area given to one of its classes and for "Change
+        class" of a piece, a conflict area or a suggestion.
 
         Args:
-            blob: H x W bool mask of the conflict area.
-            winner: Name of the class that keeps the pixels.
+            area: H x W bool mask.
+            class_id: The class that gets the pixels.
 
-        Raises:
-            SessionError: If a completion review is open.
+        Returns:
+            The op.
         """
-        self._check_not_reviewing()
-        winner_id = self.classes.by_name(winner).id
-        involved = self.layers.classes_in(blob)
-        loser_ids = [cid for cid in involved if cid != winner_id]
-        x, y = representative_point(blob)
-        op = self.ops.append(
-            ALL_LABELS,
-            "resolve",
-            point=[x, y],
-            winner=winner,
-            losers=[self.classes.by_id(cid).name for cid in loser_ids],
-        )
-        for class_id in loser_ids:
-            self.layers.remove(class_id, blob)
-        if winner_id in involved:  # the winner now owns the pixels through this op
-            winner_layer = self.layers.maps[winner_id]
-            winner_layer[blob & (winner_layer > 0)] = op.seq
-        self._touch()
+        name = self.classes.by_id(class_id).name
+        edit = partial(self.layers.assign, area, class_id)
+        return self._commit("assign", name, bbox(area), edit)
 
-    def relabel_component(self, mask: np.ndarray, from_id: int, to_id: int) -> None:
-        """Move a piece of one class to another class (a ``relabel`` op).
+    def discard(self, area: np.ndarray, class_id: int | None = None) -> Op:
+        """Clear an area from one class, or from every class (a ``discard`` op).
 
         Args:
-            mask: H x W bool mask of the piece.
-            from_id: Class that loses the pixels.
-            to_id: Class that gains them.
+            area: H x W bool mask.
+            class_id: The class losing the pixels; None for every class.
 
-        Raises:
-            SessionError: If a completion review is open.
-            ValueError: If both classes are the same.
+        Returns:
+            The op.
         """
-        self._check_not_reviewing()
-        if from_id == to_id:
-            raise ValueError("The piece already has this class")
-        piece = mask & self.layers.mask(from_id)
-        x, y = representative_point(piece)
-        op = self.ops.append(
-            self.classes.by_id(to_id).name,
-            "relabel",
-            from_label=self.classes.by_id(from_id).name,
-            point=[x, y],
-            area_px=int(np.count_nonzero(piece)),
-        )
-        self.layers.remove(from_id, piece)
-        self.layers.add(to_id, piece, op.seq)
-        self._touch()
-
-    def discard_component(self, mask: np.ndarray, class_id: int) -> None:
-        """Remove a piece from a class (a ``discard`` op).
-
-        Args:
-            mask: H x W bool mask of the piece.
-            class_id: Class that loses the pixels.
-
-        Raises:
-            SessionError: If a completion review is open.
-        """
-        self._check_not_reviewing()
-        piece = mask & self.layers.mask(class_id)
-        x, y = representative_point(piece)
-        self.ops.append(
-            self.classes.by_id(class_id).name,
-            "discard",
-            point=[x, y],
-            area_px=int(np.count_nonzero(piece)),
-        )
-        self.layers.remove(class_id, piece)
-        self._touch()
+        if class_id is None:
+            label, edit = ALL_LABELS, partial(self.layers.assign, area, 0)
+        else:
+            label = self.classes.by_id(class_id).name
+            edit = partial(self.layers.remove, class_id, area)
+        return self._commit("discard", label, bbox(area), edit)
 
     def set_incomplete(self, name: str, flag: bool) -> None:
         """Mark or unmark a class as incompletely labelled.
@@ -313,132 +254,200 @@ class ImageSession:
             self.incomplete.discard(name)
         self._touch()
 
+    def undo(self) -> Op | None:
+        """Undo the newest op; returns it, or None if there is none."""
+        return self._step(self.history.undo)
+
+    def redo(self) -> Op | None:
+        """Redo the last undone op; returns it, or None if there is none."""
+        return self._step(self.history.redo)
+
+    def _step(self, action: Callable) -> Op | None:
+        """Run an undo or redo step and mark the session changed."""
+        op = action(self._named_masks())
+        if op is not None:
+            self._changed()
+        return op
+
+    def _commit(
+        self,
+        op_type: str,
+        label: str | None,
+        box: tuple[int, int, int, int] | None,
+        edit: Callable[[], None],
+        **fields,
+    ) -> Op:
+        """Apply ``edit`` as one op and record its exact mask change.
+
+        Args:
+            op_type: The op type.
+            label: Class name, ``ALL_LABELS`` or None.
+            box: ``(x1, y1, x2, y2)`` containing every pixel ``edit`` changes;
+                None if it changes nothing.
+            edit: Function that changes the layers.
+            **fields: Type-specific op fields.
+
+        Returns:
+            The committed op.
+        """
+        op = Op(self.history.next_seq, op_type, label, fields)
+        diff = (
+            MaskDiff()
+            if box is None
+            else MaskDiff.record(self._named_masks(), box, edit)
+        )
+        self.history.push(op, diff)
+        self._changed()
+        return op
+
+    def _changed(self) -> None:
+        """The masks changed: drop cached areas and mark the session edited."""
+        self._areas = None
+        self._touch()
+
     def _touch(self) -> None:
         """Any edit: the image is dirty and (again) in progress."""
         self.dirty = True
         if self.status in ("new", "complete"):
             self.status = "in_progress"
 
-    # ------------------------------------------------------------------ completion
-    def start_completion(self, limits: CleanupLimits) -> list[CleanupItem]:
-        """Open the completion review.
+    # ------------------------------------------------------------------ small areas
+    def conflicts(self) -> tuple[np.ndarray, int]:
+        """Conflict areas: ``(int32 label image, number of areas)``."""
+        return self.layers.conflict_areas()
 
-        Args:
-            limits: Cleanup size limits.
+    @property
+    def suggestions(self) -> list[SmallArea]:
+        """Small areas waiting for the user's decision (case 3), cached."""
+        return [area for area in self._small_areas() if not area.auto]
+
+    def _small_areas(self) -> list[SmallArea]:
+        """Every small area of the current masks, cached until the next change."""
+        if self._areas is None:
+            self._areas = small_areas(self.layers, self.small_area_below)
+        return self._areas
+
+    def cleanup_auto(self) -> int:
+        """Apply the automatic small-area fixes (cases 1 and 2) as one op.
 
         Returns:
-            The cleanup suggestions (also kept in ``review``).
-
-        Raises:
-            SessionError: If conflicts remain.
+            Number of areas fixed (no op when 0).
         """
-        if self.layers.conflict_mask().any():
-            raise SessionError(
-                "Resolve all conflicts before marking the image complete."
-            )
-        self.review = suggest(
-            self.layers.compose(),
-            self.layers.strip,
-            limits.min_area,
-            limits.fill_holes_below,
-        )
-        return self.review
+        fixes = [area for area in self._small_areas() if area.auto]
+        if not fixes:
+            return 0
+        fixed = 0
 
-    def pending_count(self) -> int:
-        """Number of review items without a decision."""
-        return len(self._pending())
+        def edit():
+            nonlocal fixed
+            fixed = self._fix_until_stable(fixes)
 
-    def decide(self, item: CleanupItem, decision: str) -> None:
-        """Record the decision for one review item.
+        self._commit("cleanup_auto", None, self._full_box(), edit)
+        return fixed
+
+    def decide(self, areas: list[SmallArea], decision: str) -> int:
+        """Accept or reject suggestions, as one op.
+
+        Accept gives each area to its target, then applies the automatic fixes
+        this enables (e.g. a sliver next to an accepted speck may then touch one
+        class only). Reject adds the areas to ``cleanup_rejects``, so they are
+        never suggested again.
 
         Args:
-            item: The item.
-            decision: ``accept`` or ``reject``.
-
-        Raises:
-            ValueError: For any other decision.
-        """
-        if decision not in DECISIONS:
-            raise ValueError(f"Unknown decision {decision!r}")
-        item.decision = decision
-
-    def decide_all_pending(self, decision: str) -> int:
-        """Apply one decision to every pending review item.
-
-        Args:
+            areas: The suggestions.
             decision: ``accept`` or ``reject``.
 
         Returns:
-            Number of items decided.
+            Number of suggestions decided.
 
         Raises:
             ValueError: For an unknown decision.
         """
-        pending = self._pending()
-        for item in pending:
-            self.decide(item, decision)
-        return len(pending)
+        if decision not in DECISIONS:
+            raise ValueError(f"Unknown decision {decision!r}")
+        if not areas:
+            return 0
+        if decision == "accept":
+            self._commit(
+                "cleanup_accept",
+                None,
+                self._full_box(),
+                partial(self._fix_until_stable, areas),
+            )
+        else:
+            edit = partial(self._mark_rejected, areas)
+            self._commit("cleanup_reject", None, _union_box(areas), edit)
+        return len(areas)
 
-    def _pending(self) -> list[CleanupItem]:
-        """Review items without a decision."""
-        return [item for item in self.review or [] if item.decision is None]
+    def _fix_until_stable(self, areas: list[SmallArea]) -> int:
+        """Apply ``areas``, then the automatic fixes, until none is left.
 
-    def cancel_completion(self) -> None:
-        """Close the review without applying anything."""
-        self.review = None
+        Fixing one area can make a neighbour automatic (a sliver next to a fixed
+        speck may then touch one class only), so passes repeat, up to
+        ``MAX_CLEANUP_PASSES``. Within a pass, an area whose ring touches pixels
+        changed in that pass waits for the next pass (with fresh targets):
+        otherwise two touching specks would swap classes forever.
 
-    def finish_completion(self) -> Path:
-        """Apply the accepted items, write the label PNG and mark complete.
+        Returns:
+            Number of areas applied.
+        """
+        applied = 0
+        for _ in range(MAX_CLEANUP_PASSES):
+            if not areas:
+                break
+            changed = np.zeros(self.shape, bool)
+            for area in areas:
+                height, width = area.crop.shape
+                window = np.s_[area.y0 : area.y0 + height, area.x0 : area.x0 + width]
+                if changed[window][_grow(area.crop)].any():
+                    continue
+                self.layers.assign_crop(area.crop, area.x0, area.y0, area.target_id)
+                changed[window] |= area.crop
+                applied += 1
+            found = small_areas(self.layers, self.small_area_below)
+            areas = [area for area in found if area.auto]
+        return applied
 
-        Every item is logged as a ``cleanup`` op with its decision.
+    def _full_box(self) -> tuple[int, int, int, int]:
+        """Box ``(x1, y1, x2, y2)`` of the whole image."""
+        height, width = self.shape
+        return 0, 0, width, height
+
+    def _mark_rejected(self, areas: list[SmallArea]) -> None:
+        """Add the areas to ``cleanup_rejects``."""
+        self.layers.cleanup_rejects |= self._union(areas)
+
+    def _union(self, areas: list[SmallArea]) -> np.ndarray:
+        """Full-image bool mask of several areas."""
+        union = np.zeros(self.shape, bool)
+        for area in areas:
+            height, width = area.crop.shape
+            union[area.y0 : area.y0 + height, area.x0 : area.x0 + width] |= area.crop
+        return union
+
+    # ------------------------------------------------------------------ completion
+    def complete(self) -> Path:
+        """Fix small areas, then write the label PNG and mark the image complete.
 
         Returns:
             Path of the written ``labels/<stem>.png``.
 
         Raises:
-            SessionError: If no review is open or items are still pending.
+            SessionError: If conflicts or suggestions remain (after the fixes).
             OSError: If a file cannot be written.
         """
-        if self.review is None:
-            raise SessionError("No completion in progress")
-        if pending := self.pending_count():
-            raise SessionError(f"{pending} cleanup suggestions are still pending")
-        for item in self.review:
-            self._apply_cleanup(item)
+        self.cleanup_auto()
+        conflicts, pending = self.conflicts()[1], len(self.suggestions)
+        if conflicts or pending:
+            raise SessionError(
+                f"{conflicts} conflicts and {pending} suggestions are left."
+            )
         label_path = self.dataset.label_path(self.stem)
         save_label_png(label_path, self.layers.compose(), self.classes.palette())
-        self.review = None
         self.status = "complete"
         self.dirty = True
         self.save()
         return label_path
-
-    def _apply_cleanup(self, item: CleanupItem) -> None:
-        """Log one decided item and apply it if accepted."""
-        from_name = self.classes.by_id(item.from_id).name if item.from_id else None
-        to_name = self.classes.by_id(item.to_id).name if item.to_id else None
-        extra = {"from_label": from_name} if from_name and to_name else {}
-        op = self.ops.append(
-            to_name or from_name,
-            "cleanup",
-            kind=item.kind,
-            point=list(item.point),
-            area_px=item.area,
-            decision=item.decision,
-            **extra,
-        )
-        if item.decision != "accept":
-            return
-        mask = item.full_mask(self.shape)
-        if item.from_id:
-            self.layers.remove(item.from_id, mask)
-        if item.to_id:
-            self.layers.add(item.to_id, mask, op.seq)
-
-    def _check_not_reviewing(self) -> None:
-        """Raise SessionError while a completion review is open."""
-        if self.review is not None:
-            raise SessionError("Finish or cancel the cleanup review first")
 
 
 def _load_saved_work(
@@ -447,41 +456,42 @@ def _load_saved_work(
     stem: str,
     record: dict,
     shape: tuple[int, int],
-    sha1: str,
+    phash: str,
     strip_px: int,
-) -> tuple[LabelLayers, OpLog, str]:
-    """Load the layers and ops of an image, or empty ones with a reason.
+) -> tuple[LabelLayers, History, str]:
+    """Load the layers and history of an image, or empty ones with a reason.
 
     Returns:
-        ``(layers, ops, warning)``; ``warning`` is empty when the saved work
+        ``(layers, history, reason)``; ``reason`` is empty when the saved work
         (if any) was restored.
     """
-    empty = LabelLayers(shape[0], shape[1], classes.ids, strip_px), OpLog()
+    empty = LabelLayers(shape[0], shape[1], classes.ids, strip_px), History()
     try:
-        state = load_state(dataset.state_path(stem))
+        state = load_image_state(dataset.state_path(stem))
     except Exception as exc:  # a corrupt npz: start over, but say so
-        reason = f"The saved work for {stem} could not be read and was reset ({exc})."
-        return *empty, reason
+        return *empty, f"The saved work for {stem} could not be read ({exc})."
     if state is None:
         return *empty, ""
-    meta, arrays = state
-    if (
-        meta.get("image_sha1") != sha1
-        or (meta.get("height"), meta.get("width")) != shape
-    ):
+    entries, current = state
+    saved_phash = record.get("image_phash")
+    shapes = {mask.shape for mask in current.values()}
+    if (saved_phash and saved_phash != phash) or shapes - {shape}:
         reason = f"{stem} changed on disk since it was annotated: its work was reset."
         return *empty, reason
     ids = {c.name: c.id for c in classes}
-    layers = LabelLayers.from_arrays(arrays, ids, strip_px, shape)
-    return layers, OpLog.from_json(record.get("ops", [])), ""
+    layers = LabelLayers.from_named(current, ids, strip_px, shape)
+    return layers, History(entries), ""
 
 
-def _op_touches(op: Op, name: str) -> bool:
-    """True if ``op`` changed the layer of class ``name``."""
-    if op.label == name:
-        return True
-    if op.type == "auto_label":
-        return name in op.data.get("labels", [])
-    if op.type == "resolve":
-        return op.data.get("winner") == name or name in op.data.get("losers", [])
-    return op.data.get("from_label") == name  # cleanup reassign, relabel
+def _grow(crop: np.ndarray) -> np.ndarray:
+    """A crop and its 1-pixel ring (8-connectivity), within the same crop."""
+    return cv2.dilate(crop.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+
+
+def _union_box(areas: list[SmallArea]) -> tuple[int, int, int, int]:
+    """Bounding box ``(x1, y1, x2, y2)`` of several areas."""
+    x1 = min(area.x0 for area in areas)
+    y1 = min(area.y0 for area in areas)
+    x2 = max(area.x0 + area.crop.shape[1] for area in areas)
+    y2 = max(area.y0 + area.crop.shape[0] for area in areas)
+    return x1, y1, x2, y2

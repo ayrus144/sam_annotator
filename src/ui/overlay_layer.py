@@ -1,43 +1,35 @@
 """Label overlay: one Indexed8 QImage whose colour table holds colours and alphas.
 
-Index map: 0 transparent | 1..247 class ids | 248..251 cleanup outlines |
-252/253 conflict hatch | 254 highlighted piece outline | 255 ignore strip.
+Index map: 0 transparent | 1..251 class ids | 252/253 conflict hatch |
+255 ignore strip. Outlines are vector paths (``outline_path``), drawn by the
+scene with a pen of constant screen width.
 """
 
 from __future__ import annotations
 
 import cv2
 import numpy as np
-from PyQt5.QtGui import QColor, QImage
+from PyQt5.QtCore import QPointF, QRectF
+from PyQt5.QtGui import QColor, QImage, QPainterPath, QPolygonF
 
 from ..classes import IGNORE_VALUE, ClassSet
-from ..core.cleanup import CleanupItem
 from ..core.layers import LabelLayers
-from ..core.masks import bbox
 
-OUTLINE_ADD, OUTLINE_REMOVE, OUTLINE_ACCEPTED, OUTLINE_REJECTED = 248, 249, 250, 251
 HATCH_A, HATCH_B = 252, 253
-OUTLINE_HIGHLIGHT = 254
 
 ALPHA_NORMAL = 140
 ALPHA_SELECTED = 170
 HATCH_PERIOD = 8  # image pixels per diagonal stripe
-OUTLINE_PX = 3
 # Colour-table entries that do not depend on the classes: index -> (rgb, alpha).
 FIXED_COLORS = {
-    OUTLINE_ADD: ((40, 255, 40), 255),
-    OUTLINE_REMOVE: ((255, 40, 40), 255),
-    OUTLINE_ACCEPTED: ((255, 255, 255), 230),
-    OUTLINE_REJECTED: ((60, 60, 60), 200),
     HATCH_A: ((255, 0, 255), 220),
     HATCH_B: ((20, 20, 20), 200),
-    OUTLINE_HIGHLIGHT: ((255, 230, 0), 255),
     IGNORE_VALUE: ((128, 128, 128), 120),
 }
 
 
 class OverlayRenderer:
-    """Turns layers (plus review items) into the overlay image.
+    """Turns layers into the overlay image (outlines are drawn by the scene).
 
     Args:
         classes: The class set (colours).
@@ -46,21 +38,13 @@ class OverlayRenderer:
     def __init__(self, classes: ClassSet):
         self.classes = classes
 
-    def render(
-        self,
-        layers: LabelLayers,
-        selected: int | None = None,
-        review: list[CleanupItem] | None = None,
-        highlight: np.ndarray | None = None,
-    ) -> QImage:
+    def render(self, layers: LabelLayers, selected: int | None = None) -> QImage:
         """Draw the overlay.
 
         Args:
             layers: The layers to draw; conflicts are hatched.
             selected: The only class shown (edit mode), without the hatch;
                 None shows every class.
-            review: Cleanup items to outline.
-            highlight: H x W bool mask of a piece to outline.
 
         Returns:
             Indexed8 image of the layers' size.
@@ -70,11 +54,6 @@ class OverlayRenderer:
             _hatch(indices, layers.conflict_mask())
         else:
             indices[layers.mask(selected)] = selected
-        for item in review or []:
-            _ring(indices, item.crop, item.x0, item.y0, _outline_index(item))
-        if highlight is not None and (box := bbox(highlight)) is not None:
-            x1, y1, x2, y2 = box
-            _ring(indices, highlight[y1:y2, x1:x2], x1, y1, OUTLINE_HIGHLIGHT)
         return _indexed_qimage(indices, self.color_table(selected))
 
     def color_table(self, selected: int | None) -> list[int]:
@@ -109,27 +88,31 @@ def _hatch(indices: np.ndarray, conflicts: np.ndarray) -> None:
     indices[conflicts & ~stripe] = HATCH_B
 
 
-def _ring(indices: np.ndarray, crop: np.ndarray, x0: int, y0: int, index: int) -> None:
-    """Draw a ring of colour ``index`` around a mask crop placed at ``(x0, y0)``."""
-    kernel = np.ones((2 * OUTLINE_PX + 1, 2 * OUTLINE_PX + 1), np.uint8)
-    crop = np.pad(crop, OUTLINE_PX)
-    ring = cv2.dilate(crop.astype(np.uint8), kernel).astype(bool) & ~crop
-    x0, y0 = x0 - OUTLINE_PX, y0 - OUTLINE_PX
-    image_height, image_width = indices.shape
-    left, top = max(0, -x0), max(0, -y0)
-    right = min(ring.shape[1], image_width - x0)
-    bottom = min(ring.shape[0], image_height - y0)
-    window = indices[y0 + top : y0 + bottom, x0 + left : x0 + right]
-    window[ring[top:bottom, left:right]] = index
+def outline_path(crop: np.ndarray, x0: int, y0: int) -> QPainterPath:
+    """Outline of a mask crop placed at ``(x0, y0)``, in image coordinates.
 
+    Args:
+        crop: Bool mask.
+        x0: Column of the crop's left edge.
+        y0: Row of the crop's top edge.
 
-def _outline_index(item: CleanupItem) -> int:
-    """Colour index of an item's outline."""
-    if item.decision == "accept":
-        return OUTLINE_ACCEPTED
-    if item.decision == "reject":
-        return OUTLINE_REJECTED
-    return OUTLINE_ADD if item.is_addition else OUTLINE_REMOVE
+    Returns:
+        A path through the centres of the boundary pixels; areas of one or two
+        pixels across become small rectangles so they stay visible.
+    """
+    contours, _ = cv2.findContours(
+        crop.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE
+    )
+    path = QPainterPath()
+    for contour in contours:
+        points = contour[:, 0] + (x0, y0)
+        if len(points) < 3:
+            (left, top), (right, bottom) = points.min(axis=0), points.max(axis=0)
+            path.addRect(QRectF(left, top, right - left + 1, bottom - top + 1))
+            continue
+        path.addPolygon(QPolygonF([QPointF(x + 0.5, y + 0.5) for x, y in points]))
+        path.closeSubpath()
+    return path
 
 
 def _rgba(rgb: tuple[int, int, int], alpha: int) -> int:

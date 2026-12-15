@@ -1,21 +1,21 @@
-"""Per-class provenance layers.
+"""Per-class label masks.
 
-Each class has an ``H x W uint16`` map: 0 = absent, k = seq of the op that last
-added the pixel. Layers may overlap; an overlap is a conflict. The ignore strip
-(bottom rows) never holds label pixels and is 255 in the composed map.
+Each class has an ``H x W`` bool mask. Masks may overlap; an overlap is a
+conflict. The ignore strip (bottom rows) never holds label pixels and is 255 in
+the composed map. ``cleanup_rejects`` marks the pixels of cleanup suggestions
+the user rejected, so they are not suggested again.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
-import cv2
 import numpy as np
 
 from ..classes import IGNORE_VALUE
-from .masks import component_sizes, components
+from .masks import components
 
-ARRAY_PREFIX = "layer__"
+CLEANUP_REJECTS = "cleanup_rejects"
 
 
 class ConflictError(RuntimeError):
@@ -23,12 +23,12 @@ class ConflictError(RuntimeError):
 
 
 class LabelLayers:
-    """One provenance map per class for one image.
+    """One bool mask per class for one image, plus the rejected-suggestion mask.
 
     Args:
         height: Image height.
         width: Image width.
-        class_ids: Ids of the classes to hold layers for.
+        class_ids: Ids of the classes to hold masks for.
         strip_px: Height of the ignore strip at the bottom.
     """
 
@@ -38,9 +38,10 @@ class LabelLayers:
         self.height, self.width = height, width
         self.strip_px = strip_px
         self.strip = strip_mask(height, width, strip_px)
-        self.maps: dict[int, np.ndarray] = {
-            class_id: np.zeros((height, width), np.uint16) for class_id in class_ids
+        self.masks: dict[int, np.ndarray] = {
+            class_id: np.zeros((height, width), bool) for class_id in class_ids
         }
+        self.cleanup_rejects = np.zeros((height, width), bool)
 
     # ------------------------------------------------------------------ queries
     @property
@@ -50,47 +51,47 @@ class LabelLayers:
 
     @property
     def class_ids(self) -> list[int]:
-        """Ids of the classes with a layer."""
-        return list(self.maps)
+        """Ids of the classes with a mask."""
+        return list(self.masks)
 
     def mask(self, class_id: int) -> np.ndarray:
-        """Bool mask of the pixels in a class's layer."""
-        return self.maps[class_id] > 0
+        """The live bool mask of a class (do not modify it directly)."""
+        return self.masks[class_id]
 
     def area(self, class_id: int) -> int:
-        """Number of pixels in a class's layer."""
-        return int(np.count_nonzero(self.maps[class_id]))
+        """Number of pixels of a class."""
+        return int(np.count_nonzero(self.masks[class_id]))
 
     def is_empty(self, class_id: int | None = None) -> bool:
-        """True if the layer (or every layer, when ``class_id`` is None) is empty."""
-        class_ids = self.maps if class_id is None else [class_id]
-        return not any(self.maps[i].any() for i in class_ids)
-
-    def op_ids(self, class_id: int) -> list[int]:
-        """Seqs of the ops that still own pixels of a class's layer."""
-        return [int(seq) for seq in np.unique(self.maps[class_id]) if seq]
+        """True if the class (or every class, when ``class_id`` is None) is empty."""
+        class_ids = self.masks if class_id is None else [class_id]
+        return not any(self.masks[i].any() for i in class_ids)
 
     def count(self) -> np.ndarray:
-        """Number of layers covering each pixel, as H x W uint8."""
+        """Number of classes covering each pixel, as H x W uint8."""
         counts = np.zeros(self.shape, np.uint8)
-        for layer in self.maps.values():
-            counts += layer > 0
+        for mask in self.masks.values():
+            counts += mask
         return counts
 
     def conflict_mask(self) -> np.ndarray:
-        """Bool mask of the pixels covered by two or more layers."""
+        """Bool mask of the pixels covered by two or more classes."""
         return self.count() >= 2
 
-    def conflict_blobs(self) -> tuple[np.ndarray, int]:
-        """8-connected conflict areas: ``(int32 label image, number of blobs)``."""
+    def conflict_areas(self) -> tuple[np.ndarray, int]:
+        """8-connected conflict areas: ``(int32 label image, number of areas)``."""
         return components(self.conflict_mask())
 
     def classes_in(self, region: np.ndarray) -> list[int]:
         """Ids of the classes with at least one pixel inside ``region``."""
-        return [cid for cid, layer in self.maps.items() if (layer[region] > 0).any()]
+        return [cid for cid, mask in self.masks.items() if mask[region].any()]
+
+    def classes_at(self, x: int, y: int) -> list[int]:
+        """Ids of the classes covering pixel ``(x, y)``, in id order."""
+        return [cid for cid, mask in self.masks.items() if mask[y, x]]
 
     def compose(self, allow_conflicts: bool = False) -> np.ndarray:
-        """Flatten the layers into one label map.
+        """Flatten the masks into one label map.
 
         Args:
             allow_conflicts: For display only: overlapping pixels take the
@@ -100,130 +101,87 @@ class LabelLayers:
             H x W uint8: 0 unlabelled, class ids, 255 in the ignore strip.
 
         Raises:
-            ConflictError: If layers overlap and ``allow_conflicts`` is False.
+            ConflictError: If masks overlap and ``allow_conflicts`` is False.
         """
         if not allow_conflicts and self.conflict_mask().any():
             raise ConflictError("Unresolved conflicts")
         composed = np.zeros(self.shape, np.uint8)
-        for class_id in sorted(self.maps):
-            composed[self.maps[class_id] > 0] = class_id
+        for class_id in sorted(self.masks):
+            composed[self.masks[class_id]] = class_id
         composed[self.strip] = IGNORE_VALUE
         return composed
 
-    # ------------------------------------------------------------------ edits
-    def add(self, class_id: int, mask: np.ndarray, op_seq: int) -> int:
-        """Union ``mask`` (minus the strip) into a layer.
-
-        Args:
-            class_id: Target class.
-            mask: H x W bool mask.
-            op_seq: Provenance value for the pixels.
-
-        Returns:
-            Number of pixels that were not in the layer before.
-        """
-        allowed = mask & ~self.strip
-        layer = self.maps[class_id]
-        added = int(np.count_nonzero(allowed & (layer == 0)))
-        layer[allowed] = op_seq
-        return added
-
-    def remove(self, class_id: int, mask: np.ndarray) -> int:
-        """Remove ``mask`` from a layer.
-
-        Args:
-            class_id: Target class.
-            mask: H x W bool mask.
-
-        Returns:
-            Number of pixels removed.
-        """
-        layer = self.maps[class_id]
-        removed = int(np.count_nonzero(mask & (layer > 0)))
-        layer[mask] = 0
-        return removed
-
-    def resolve_small_conflicts(self, max_area: int) -> int:
-        """Give each small conflict area to the class with the largest piece there.
-
-        For every class in a conflict area, the size of its largest connected
-        piece overlapping the area is measured; the class with the biggest one
-        keeps the area (on a tie, the lower class id) and keeps its provenance.
-        The other classes lose the area. Auto label leaves many such slivers
-        where neighbouring objects meet.
-
-        Args:
-            max_area: Areas with fewer pixels than this are resolved; 0 or less
-                resolves nothing.
-
-        Returns:
-            Number of conflict areas resolved.
-        """
-        if max_area <= 0:
-            return 0
-        count, blob_labels, stats, _ = cv2.connectedComponentsWithStats(
-            self.conflict_mask().astype(np.uint8), connectivity=8, ltype=cv2.CV_32S
-        )
-        small = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] < max_area]
-        pieces: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        for blob_id in small:
-            x, y, width, height = stats[blob_id, :4]
-            window = np.s_[y : y + height, x : x + width]
-            blob = blob_labels[window] == blob_id
-            sizes = {}
-            for class_id in sorted(self.maps):
-                if not self.maps[class_id][window][blob].any():
-                    continue
-                if class_id not in pieces:
-                    pieces[class_id] = component_sizes(self.mask(class_id))
-                labels, areas = pieces[class_id]
-                touching = labels[window][blob]
-                sizes[class_id] = int(areas[touching[touching > 0]].max())
-            winner = max(sizes, key=lambda class_id: (sizes[class_id], -class_id))
-            for class_id in sizes:
-                if class_id != winner:
-                    self.maps[class_id][window][blob] = 0
-        return len(small)
-
-    def replace(self, class_id: int, mask: np.ndarray, op_seq: int) -> None:
-        """Set a layer to exactly ``mask`` (minus the strip), owned by ``op_seq``."""
-        self.maps[class_id][:] = 0
-        self.add(class_id, mask, op_seq)
-
-    def clear(self) -> None:
-        """Empty every layer."""
-        for layer in self.maps.values():
-            layer[:] = 0
-
-    # ------------------------------------------------------------------ persistence
-    def to_arrays(self, names: dict[int, str]) -> dict[str, np.ndarray]:
-        """Name the layers for saving.
+    def named_masks(self, names: dict[int, str]) -> dict[str, np.ndarray]:
+        """Every live mask by name: the classes, then ``cleanup_rejects``.
 
         Args:
             names: Class name by id.
 
         Returns:
-            ``{"layer__<name>": map}`` for every class.
+            ``{name: mask}``; changing a returned array changes the layers.
         """
-        return {
-            f"{ARRAY_PREFIX}{names[cid]}": layer for cid, layer in self.maps.items()
-        }
+        named = {names[cid]: mask for cid, mask in self.masks.items()}
+        named[CLEANUP_REJECTS] = self.cleanup_rejects
+        return named
 
+    # ------------------------------------------------------------------ edits
+    def add(self, class_id: int, mask: np.ndarray) -> None:
+        """Union ``mask`` (minus the strip) into a class."""
+        self.masks[class_id] |= mask & ~self.strip
+
+    def remove(self, class_id: int, mask: np.ndarray) -> None:
+        """Remove ``mask`` from a class."""
+        self.masks[class_id] &= ~mask
+
+    def assign(self, mask: np.ndarray, class_id: int) -> None:
+        """Give the pixels of ``mask`` to one class only.
+
+        Args:
+            mask: H x W bool mask.
+            class_id: The class that keeps the pixels; 0 leaves them unlabelled.
+        """
+        for other_id in self.masks:
+            if other_id != class_id:
+                self.remove(other_id, mask)
+        if class_id:
+            self.add(class_id, mask)
+
+    def assign_crop(self, crop: np.ndarray, x0: int, y0: int, class_id: int) -> None:
+        """``assign`` for a mask crop placed at ``(x0, y0)`` (faster for small areas).
+
+        Args:
+            crop: Bool mask of the pixels, inside its bounding box.
+            x0: Column of the crop's left edge.
+            y0: Row of the crop's top edge.
+            class_id: The class that keeps the pixels; 0 leaves them unlabelled.
+        """
+        height, width = crop.shape
+        window = np.s_[y0 : y0 + height, x0 : x0 + width]
+        for other_id, mask in self.masks.items():
+            if other_id != class_id:
+                mask[window] &= ~crop
+        if class_id:
+            self.masks[class_id][window] |= crop & ~self.strip[window]
+
+    def replace(self, class_id: int, mask: np.ndarray) -> None:
+        """Set a class to exactly ``mask`` (minus the strip)."""
+        self.masks[class_id][:] = mask & ~self.strip
+
+    # ------------------------------------------------------------------ persistence
     @classmethod
-    def from_arrays(
+    def from_named(
         cls,
-        arrays: dict[str, np.ndarray],
+        named: dict[str, np.ndarray],
         ids: dict[str, int],
         strip_px: int,
         shape: tuple[int, int],
     ) -> LabelLayers:
-        """Rebuild layers from ``to_arrays`` output.
+        """Rebuild layers from saved masks keyed by name (``named_masks`` output).
 
-        Layers of classes no longer in ``ids`` are dropped; pixels in the strip
-        are cleared.
+        Masks of classes no longer in ``ids`` are dropped.
 
         Args:
-            arrays: Saved arrays (other keys are ignored).
+            named: Saved masks; missing names stay empty.
             ids: Class id by name.
             strip_px: Height of the ignore strip.
             shape: Expected ``(height, width)``.
@@ -232,20 +190,16 @@ class LabelLayers:
             The layers.
 
         Raises:
-            ValueError: If a saved layer has the wrong shape.
+            ValueError: If a saved mask has the wrong shape.
         """
         layers = cls(shape[0], shape[1], ids.values(), strip_px)
-        for key, array in arrays.items():
-            name = key.removeprefix(ARRAY_PREFIX)
-            if name == key or name not in ids:
-                continue
+        for name, array in named.items():
             if array.shape != shape:
-                raise ValueError(
-                    f"layer {name} has shape {array.shape}, expected {shape}"
-                )
-            layer = array.astype(np.uint16, copy=True)
-            layer[layers.strip] = 0
-            layers.maps[ids[name]] = layer
+                raise ValueError(f"mask {name} has shape {array.shape}, not {shape}")
+            if name == CLEANUP_REJECTS:
+                layers.cleanup_rejects[:] = array
+            elif name in ids:
+                layers.masks[ids[name]][:] = array
         return layers
 
 

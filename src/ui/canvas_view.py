@@ -2,16 +2,24 @@
 
 Wheel zooms at the cursor. Left-drag past 5 px, middle-drag and the scroll bars
 (shown when zoomed in) pan. A right click without movement asks for a context
-menu; a right drag is reserved for drawing a box (edit mode, Phase 3) and opens
-no menu. Arrow keys never scroll the view (they are left to the window, for
+menu; a right drag past 5 px draws a box (a dashed rubber band) and reports it
+on release. Arrow keys never scroll the view (they are left to the window, for
 variant cycling in edit mode).
 """
 
 from __future__ import annotations
 
-from PyQt5.QtCore import QPoint, QPointF, Qt, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
-from PyQt5.QtWidgets import QFrame, QGraphicsView
+from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import (
+    QBrush,
+    QColor,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QWheelEvent,
+)
+from PyQt5.QtWidgets import QFrame, QGraphicsRectItem, QGraphicsView
 
 from .canvas_scene import CanvasScene
 
@@ -19,6 +27,7 @@ PAN_THRESHOLD_PX = 5
 ZOOM_STEP = 1.25
 MIN_ZOOM, MAX_ZOOM = 0.05, 40.0
 BACKGROUND = QColor(50, 50, 50)
+BOX_COLOR = QColor(255, 230, 0)
 WINDOW_KEYS = {
     Qt.Key_Up,
     Qt.Key_Down,
@@ -37,6 +46,7 @@ class CanvasView(QGraphicsView):
         double_clicked(QPointF): Left double click.
         context_requested(QPointF, QPoint): Right click without dragging, with
             the scene position and the global screen position.
+        box_drawn(QRectF): Right drag finished; the box in scene coordinates.
 
     Args:
         parent: Optional Qt parent.
@@ -45,6 +55,7 @@ class CanvasView(QGraphicsView):
     clicked = pyqtSignal(QPointF)
     double_clicked = pyqtSignal(QPointF)
     context_requested = pyqtSignal(QPointF, QPoint)
+    box_drawn = pyqtSignal(QRectF)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -65,6 +76,7 @@ class CanvasView(QGraphicsView):
         self._last_pos = QPoint()
         self._panning = False
         self._dragged = False
+        self._box_item: QGraphicsRectItem | None = None
 
     # ------------------------------------------------------------------ zoom
     def fit(self) -> None:
@@ -107,7 +119,7 @@ class CanvasView(QGraphicsView):
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        """Pan; a left drag becomes a pan once it passes the threshold."""
+        """Pan or draw the box once a drag passes the threshold."""
         if self._press_button != Qt.NoButton and self._moved_since_press(event.pos()):
             self._dragged = True
         if self._press_button == Qt.LeftButton and self._dragged and not self._panning:
@@ -116,16 +128,23 @@ class CanvasView(QGraphicsView):
         if self._panning:
             self._pan_by(event.pos() - self._last_pos)
             self._last_pos = event.pos()
+        elif self._press_button == Qt.RightButton and self._dragged:
+            self._draw_box(event.pos())
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """Emit ``clicked`` or ``context_requested`` for presses that did not drag."""
+        """Emit ``clicked``, ``context_requested`` or ``box_drawn``."""
         button = self._press_button
         dragged = self._dragged or self._moved_since_press(event.pos())
         self._press_button, self._panning, self._dragged = Qt.NoButton, False, False
         self.unsetCursor()
         event.accept()
-        if event.button() != button or dragged:
+        box = self._take_box()
+        if event.button() != button:
+            return
+        if dragged:
+            if button == Qt.RightButton and box is not None:
+                self.box_drawn.emit(box)
             return
         scene_pos = self.mapToScene(event.pos())
         if button == Qt.RightButton:
@@ -142,6 +161,26 @@ class CanvasView(QGraphicsView):
     def contextMenuEvent(self, event) -> None:
         """Swallow Qt's menu event: menus open on right-button release instead."""
         event.accept()
+
+    def _draw_box(self, pos: QPoint) -> None:
+        """Show the rubber band from the press position to ``pos``."""
+        rect = QRectF(
+            self.mapToScene(self._press_pos), self.mapToScene(pos)
+        ).normalized()
+        if self._box_item is None:
+            pen = QPen(BOX_COLOR, 1, Qt.DashLine)
+            pen.setCosmetic(True)
+            self._box_item = self.canvas.addRect(rect, pen)
+        self._box_item.setRect(rect)
+
+    def _take_box(self) -> QRectF | None:
+        """Remove the rubber band; return its rectangle, if one was drawn."""
+        if self._box_item is None:
+            return None
+        rect = self._box_item.rect()
+        self.canvas.removeItem(self._box_item)
+        self._box_item = None
+        return rect
 
     def _moved_since_press(self, pos: QPoint) -> bool:
         """True if ``pos`` is farther than the pan threshold from the press."""
