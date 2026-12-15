@@ -19,16 +19,16 @@ GESTURES = (
     ("Anywhere", "F1", "This help"),
     ("Anywhere", "Class list click or number key", "Edit that class"),
     (
-        "Anywhere",
+        "Overview",
         "Right-click an outlined suggestion",
         "Accept, reject, change class or discard it",
     ),
     (
-        "Anywhere",
-        "Accept / Reject buttons",
-        "Decide every suggestion shown (or the selected ones)",
+        "Overview",
+        "Accept / Reject / Resolve buttons",
+        "Decide every suggestion or conflict (or the selected ones)",
     ),
-    ("Anywhere", "N", "Show the next suggestion"),
+    ("Overview", "N", "Show the next conflict or suggestion"),
     ("Overview", "Double-click a label", "Edit that class"),
     (
         "Overview",
@@ -36,10 +36,10 @@ GESTURES = (
         "Choose its class, change class or discard it",
     ),
     ("Overview", "Right-click a label piece", "Change its class, or discard it"),
-    ("Overview", "Right-drag a box", "Select the suggestions inside it"),
+    ("Overview", "Right-drag a box", "Select the conflicts or suggestions inside it"),
     ("Overview", "Esc", "Clear the selection"),
     ("Edit", "Right-click a piece of the class", "Change its class, or discard it"),
-    ("Edit", "Esc", "Back to the overview (small areas are fixed then)"),
+    ("Edit", "Esc", "Back to the overview"),
 )
 
 

@@ -13,7 +13,6 @@ from collections.abc import Iterable
 import numpy as np
 
 from ..classes import IGNORE_VALUE
-from .masks import components
 
 CLEANUP_REJECTS = "cleanup_rejects"
 
@@ -77,10 +76,6 @@ class LabelLayers:
     def conflict_mask(self) -> np.ndarray:
         """Bool mask of the pixels covered by two or more classes."""
         return self.count() >= 2
-
-    def conflict_areas(self) -> tuple[np.ndarray, int]:
-        """8-connected conflict areas: ``(int32 label image, number of areas)``."""
-        return components(self.conflict_mask())
 
     def classes_in(self, region: np.ndarray) -> list[int]:
         """Ids of the classes with at least one pixel inside ``region``."""

@@ -40,14 +40,10 @@ _RING_KERNEL = np.ones((3, 3), np.uint8)
 
 
 @dataclass
-class SmallArea:
-    """One small area and its target.
+class Area:
+    """A connected area of the image.
 
     Attributes:
-        kind: ``speck``, ``sliver`` or ``hole``.
-        class_ids: Classes covering the area now (none for a hole).
-        target_id: Class the area should go to; 0 clears it.
-        auto: True for cases 1 and 2 (applied without asking).
         x0: Crop origin column, in image coordinates.
         y0: Crop origin row, in image coordinates.
         crop: Bool mask of the area inside its bounding box.
@@ -55,22 +51,11 @@ class SmallArea:
         area: Number of pixels.
     """
 
-    kind: str
-    class_ids: tuple[int, ...]
-    target_id: int
-    auto: bool
     x0: int
     y0: int
     crop: np.ndarray
     point: tuple[int, int]
     area: int
-
-    def full_mask(self, shape: tuple[int, int]) -> np.ndarray:
-        """The area as a full-image bool mask of ``shape``."""
-        mask = np.zeros(shape, bool)
-        height, width = self.crop.shape
-        mask[self.y0 : self.y0 + height, self.x0 : self.x0 + width] = self.crop
-        return mask
 
     def contains(self, x: int, y: int) -> bool:
         """True if image pixel ``(x, y)`` belongs to the area."""
@@ -80,9 +65,22 @@ class SmallArea:
             return False
         return bool(self.crop[crop_y, crop_x])
 
-    def involves(self, class_id: int) -> bool:
-        """True if the area holds ``class_id`` now or would go to it."""
-        return class_id == self.target_id or class_id in self.class_ids
+
+@dataclass
+class SmallArea(Area):
+    """One small area and its target.
+
+    Attributes:
+        kind: ``speck``, ``sliver`` or ``hole``.
+        class_ids: Classes covering the area now (none for a hole).
+        target_id: Class the area should go to; 0 clears it.
+        auto: True for cases 1 and 2 (applied without asking).
+    """
+
+    kind: str
+    class_ids: tuple[int, ...]
+    target_id: int
+    auto: bool
 
 
 @dataclass(frozen=True)
@@ -137,6 +135,26 @@ def _hole_rule(ring: Ring, covering, largest) -> Decision:
 RULES: dict[str, Rule] = {SPECK: _speck_rule, SLIVER: _sliver_rule, HOLE: _hole_rule}
 
 
+def conflict_areas(layers: LabelLayers) -> list[Area]:
+    """Find every conflict area (pixels in two or more classes), of any size.
+
+    Args:
+        layers: The label layers.
+
+    Returns:
+        The 8-connected areas, sorted top-to-bottom, then left-to-right.
+    """
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        layers.conflict_mask().astype(np.uint8), connectivity=8, ltype=cv2.CV_32S
+    )
+    areas = []
+    for index in range(1, count):
+        x, y, width, height, size = (int(v) for v in stats[index])
+        crop = labels[y : y + height, x : x + width] == index
+        areas.append(Area(x, y, crop, _point(crop, x, y), size))
+    return sorted(areas, key=_reading_order)
+
+
 def small_areas(layers: LabelLayers, max_area: int) -> list[SmallArea]:
     """Find every small area of the layers and its target.
 
@@ -160,8 +178,7 @@ def small_areas(layers: LabelLayers, max_area: int) -> list[SmallArea]:
         for kind, class_id, region in regions
         for area in finder.areas(kind, class_id, region)
     ]
-    areas.sort(key=lambda area: (area.point[1], area.point[0]))
-    return areas
+    return sorted(areas, key=_reading_order)
 
 
 class _AreaFinder:
@@ -202,17 +219,8 @@ class _AreaFinder:
             if decision is None:
                 continue
             target_id, auto = decision
-            yield SmallArea(
-                kind,
-                involved,
-                target_id,
-                auto,
-                x0,
-                y0,
-                crop,
-                _point(crop, x0, y0),
-                size,
-            )
+            point = _point(crop, x0, y0)
+            yield SmallArea(x0, y0, crop, point, size, kind, involved, target_id, auto)
 
     def _target(self, kind, involved, window, crop, on_edge) -> Decision:
         """Measure the ring of one area and apply the rule of its kind."""
@@ -250,6 +258,12 @@ class _AreaFinder:
         touching = labels[window][touch]
         touching = touching[touching > 0]
         return int(sizes[touching].max()) if touching.size else 0
+
+
+def _reading_order(area: Area) -> tuple[int, int]:
+    """Sort key: top-to-bottom, then left-to-right."""
+    x, y = area.point
+    return y, x
 
 
 def _point(crop: np.ndarray, x0: int, y0: int) -> tuple[int, int]:

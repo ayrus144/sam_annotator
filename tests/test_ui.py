@@ -83,29 +83,46 @@ def test_full_flow_without_model(window, monkeypatch):
     sky = np.zeros((h, wd), bool)
     sky[560:595, 1150:1300] = True  # ... whose speck above touches sky and road
     _auto_label(w, {"road": road, "snow": snow, "sky": sky})
-    assert [op.type for op in w.session.ops] == ["auto_label", "cleanup_auto"]
-    assert "2 small areas fixed" in w.statusBar().currentMessage()
     layers = w.session.layers
-    assert layers.mask(road_id)[901, 1501] and not layers.mask(snow_id)[804, 1004]
-    assert [a.target_id for a in w.session.suggestions] == [road_id]
-    assert w._conflicts()[1] == 2 and "2 conflicts" in w.conflict_hint.text()
-    assert len(w.view.canvas.outline_items) == 1  # one outline per suggestion
+    assert [op.type for op in w.session.ops] == ["auto_label"]  # no cleanup yet
+    assert layers.mask(snow_id)[804, 1004] and not w._suggestions()
+    assert w.item_count.text() == "4 conflicts left"
+    assert not w.resolve_btn.isHidden() and w.accept_btn.isHidden()
+
+    # leaving edit mode does not clean up; edit mode has no review box
+    w.enter_edit(road_id)
+    assert w.review_box.isHidden()
+    w.back_to_overview()
+    assert len(w.session.ops) == 1 and not w.review_box.isHidden()
+
+    # large conflicts come first: Mark complete changes nothing
+    w.mark_complete()
+    assert len(w.session.ops) == 1 and not w._reviewing
 
     # a conflict area: its classes are offered first
     _pick(monkeypatch, _choose("assign", road_id))
     w._on_context(QPointF(200, 620), QPoint())
-    assert w._conflicts()[1] == 1 and w.session.ops[-1].type == "assign"
+    assert len(w.session.conflicts) == 3 and w.session.ops[-1].type == "assign"
+
+    # Mark complete fixes the clear cases and starts the review
+    w.mark_complete()
+    assert w._reviewing and w.session.ops[-1].type == "cleanup_auto"
+    assert layers.mask(road_id)[901, 1501] and not layers.mask(snow_id)[804, 1004]
+    assert [a.target_id for a in w._suggestions()] == [road_id]
+    assert w.item_count.text() == "1 suggestion left" and w.resolve_btn.isHidden()
+    assert len(w.view.canvas.outline_items) == 1  # one outline per suggestion
+    assert not w.dataset.label_path("000001").exists()
 
     # box selection, then Accept acts on the selection only
     w._on_box(QRectF(1190, 600, 30, 3))  # holds the sliver's point only
     assert len(w._selected) == 1 and w.accept_btn.text() == "Accept selected (1)"
     w.decide_suggestions("accept")
     assert w.session.ops[-1].type == "cleanup_accept"
-    assert len(w.session.suggestions) == 1 and not w._selected  # the freed speck
+    assert len(w._suggestions()) == 1 and not w._selected  # the freed speck
     w._on_box(QRectF(0, 0, 50, 50))  # nothing inside
     assert w.accept_btn.text() == "Accept all"
     w.decide_suggestions("accept")
-    assert not w.session.suggestions and w._conflicts()[1] == 0
+    assert not w._items() and w.review_box.isHidden()
 
     # undo / redo
     w.undo()
@@ -133,10 +150,10 @@ def test_full_flow_without_model(window, monkeypatch):
     assert not w.session.layers.mask(snow_id).any()
     assert w.session.ops[-1].type == "discard" and w.session.ops[-1].label == "snow"
     w._on_escape()
-    assert w.mode == Mode.OVERVIEW
+    assert w.mode == Mode.OVERVIEW and not w._reviewing  # editing ended the review
 
     w.mark_complete()
-    assert w.session.status == "complete"
+    assert w.session.status == "complete" and not w._reviewing
     lab = np.array(Image.open(w.dataset.label_path("000001")))
     assert lab.shape == (h, wd) and (lab[h - 135 :] == 255).all()
     assert lab[620, 200] == road_id and lab[599, 1205] == road_id
@@ -148,6 +165,87 @@ def test_full_flow_without_model(window, monkeypatch):
     assert w.session.status == "complete" and "snow" in w.session.incomplete
     w.undo()
     assert w.session.layers.mask(snow_id).any() and w.session.status == "in_progress"
+
+
+def test_next_box_and_resolve_conflicts(window, monkeypatch):
+    w = window
+    road_id, sky_id = w.classes.by_name("road").id, w.classes.by_name("sky").id
+    road, sky = np.zeros(w.session.shape, bool), np.zeros(w.session.shape, bool)
+    road[500:, :] = True
+    for x in (100, 500, 900):
+        sky[450:550, x : x + 100] = True  # three large conflicts with road
+    _auto_label(w, {"road": road, "sky": sky})
+    assert w.item_count.text() == "3 conflicts left"
+    assert w.resolve_btn.text() == "Resolve all..." and not w.view.canvas.outline_items
+
+    centers = []
+    monkeypatch.setattr(
+        w.view, "center_on_image_point", lambda x, y, min_zoom: centers.append(x)
+    )
+    for _ in range(4):
+        w.show_next_item()
+    assert [x // 100 for x in centers] == [1, 5, 9, 1]  # wraps around
+
+    # two of three in the box: one op gives both to sky
+    w._on_box(QRectF(0, 400, 700, 200))
+    assert w.resolve_btn.text() == "Resolve selected (2)..."
+    assert len(w.view.canvas.outline_items) == 2
+    _pick(monkeypatch, _choose("assign", sky_id))
+    w.resolve_conflicts()
+    layers = w.session.layers
+    assert len(w.session.ops) == 2 and len(w.session.conflicts) == 1
+    assert layers.mask(sky_id)[520, 550] and not layers.mask(road_id)[520, 550]
+    w._on_box(QRectF(850, 400, 300, 200))
+    w._on_escape()
+    assert not w._selected
+
+    _pick(monkeypatch, _choose("assign", road_id))
+    w.resolve_conflicts()  # all that are left
+    assert w.review_box.isHidden() and layers.mask(road_id)[520, 950]
+    w.undo()
+    assert w.item_count.text() == "1 conflict left"
+
+    w._reviewing = True  # a new Auto label ends a running review
+    _auto_label(w, {"road": road, "sky": sky})
+    assert not w._reviewing
+
+
+def test_images_covered_by_the_ignore_region_are_skipped(app, tmp_path, monkeypatch):
+    images = tmp_path / "ds" / "images"
+    images.mkdir(parents=True)
+    noise = np.random.default_rng(0).integers(0, 255, (300, 200, 3), np.uint8)
+    sideways = Image.Exif()
+    sideways[274] = 6  # stored 300 high and 100 wide, upright only 100 high
+    for name, array, options in (
+        ("a_below", noise[:134], {}),
+        ("b_usable", noise, {}),
+        ("c_equal", noise[:135], {}),
+        ("d_sideways", noise[:, :100], {"exif": sideways}),
+        ("e_just_above", noise[:136], {}),
+        ("f_below", noise[:50], {}),
+    ):
+        Image.fromarray(array).save(images / f"{name}.png", **options)
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[2]))
+    classes = ClassSet.load(REPO / "assets/configs/classes.json")
+    w = MainWindow(Dataset(tmp_path / "ds"), classes, load_config(classes))
+
+    assert w.start() and w.session.stem == "b_usable"
+    assert "a_below.png" in errors[0] and "134 px" in errors[0]
+    w.go(+1)
+    assert w.session.stem == "e_just_above"
+    assert "c_equal.png" in errors[1] and "1 more" in errors[1]
+    w.go(+1)  # nothing usable ahead: the current image stays open
+    assert w.session.stem == "e_just_above" and "f_below.png" in errors[2]
+    w.go(-1)
+    assert w.session.stem == "b_usable" and "d_sideways.png" in errors[3]
+    w.close()
+
+    for name in ("b_usable", "e_just_above"):
+        (images / f"{name}.png").unlink()
+    w = MainWindow(Dataset(tmp_path / "ds"), classes, load_config(classes))
+    assert not w.start() and w.session is None and "3 more" in errors[4]
+    w.close()
 
 
 def test_built_app_without_console_and_unexpected_error(app, monkeypatch):

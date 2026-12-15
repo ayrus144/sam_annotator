@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from ..classes import ClassSet
-from .cleanup import SmallArea, small_areas
+from .cleanup import SLIVER, Area, SmallArea, conflict_areas, small_areas
 from .dataset import Dataset, image_phash, load_rgb
 from .history import History, MaskDiff
 from .io import (
@@ -71,6 +71,7 @@ class ImageSession:
     dirty: bool = False
     reset_reason: str = ""
     _areas: list[SmallArea] | None = field(default=None, repr=False)
+    _conflicts: list[Area] | None = field(default=None, repr=False)
 
     # ------------------------------------------------------------------ open / save
     @classmethod
@@ -204,7 +205,7 @@ class ImageSession:
 
         height, width = self.shape
         return self._commit(
-            "auto_label", ALL_LABELS, (0, 0, width, height), edit, variant="objects"
+            "auto_label", ALL_LABELS, (0, 0, width, height), edit, variant="semantic"
         )
 
     def assign(self, area: np.ndarray, class_id: int) -> Op:
@@ -302,7 +303,7 @@ class ImageSession:
 
     def _changed(self) -> None:
         """The masks changed: drop cached areas and mark the session edited."""
-        self._areas = None
+        self._areas = self._conflicts = None
         self._touch()
 
     def _touch(self) -> None:
@@ -311,10 +312,28 @@ class ImageSession:
         if self.status in ("new", "complete"):
             self.status = "in_progress"
 
+    # ------------------------------------------------------------------ conflicts
+    @property
+    def conflicts(self) -> list[Area]:
+        """Areas in two or more classes, cached until the next change."""
+        if self._conflicts is None:
+            self._conflicts = conflict_areas(self.layers)
+        return self._conflicts
+
+    @property
+    def large_conflicts(self) -> list[Area]:
+        """The conflicts that the small-area cleanup does not handle."""
+        return [area for area in self.conflicts if area.area >= self.small_area_below]
+
+    def union(self, areas: Iterable[Area]) -> np.ndarray:
+        """Full-image bool mask of several areas."""
+        union = np.zeros(self.shape, bool)
+        for area in areas:
+            height, width = area.crop.shape
+            union[area.y0 : area.y0 + height, area.x0 : area.x0 + width] |= area.crop
+        return union
+
     # ------------------------------------------------------------------ small areas
-    def conflicts(self) -> tuple[np.ndarray, int]:
-        """Conflict areas: ``(int32 label image, number of areas)``."""
-        return self.layers.conflict_areas()
 
     @property
     def suggestions(self) -> list[SmallArea]:
@@ -415,32 +434,33 @@ class ImageSession:
 
     def _mark_rejected(self, areas: list[SmallArea]) -> None:
         """Add the areas to ``cleanup_rejects``."""
-        self.layers.cleanup_rejects |= self._union(areas)
-
-    def _union(self, areas: list[SmallArea]) -> np.ndarray:
-        """Full-image bool mask of several areas."""
-        union = np.zeros(self.shape, bool)
-        for area in areas:
-            height, width = area.crop.shape
-            union[area.y0 : area.y0 + height, area.x0 : area.x0 + width] |= area.crop
-        return union
+        self.layers.cleanup_rejects |= self.union(areas)
 
     # ------------------------------------------------------------------ completion
     def complete(self) -> Path:
         """Fix small areas, then write the label PNG and mark the image complete.
 
+        Nothing is fixed while large conflicts remain: resolving them changes
+        the small areas around them.
+
         Returns:
             Path of the written ``labels/<stem>.png``.
 
         Raises:
-            SessionError: If conflicts or suggestions remain (after the fixes).
+            SessionError: If large conflicts remain, or, after the automatic
+                fixes, any suggestion or conflict (e.g. a rejected sliver).
             OSError: If a file cannot be written.
         """
+        if large := len(self.large_conflicts):
+            raise SessionError(f"Conflicts left to resolve first: {large}.")
         self.cleanup_auto()
-        conflicts, pending = self.conflicts()[1], len(self.suggestions)
+        pending = self.suggestions
+        slivers = sum(area.kind == SLIVER for area in pending)
+        conflicts = len(self.conflicts) - slivers  # slivers are conflicts too
         if conflicts or pending:
             raise SessionError(
-                f"{conflicts} conflicts and {pending} suggestions are left."
+                f"Suggestions left to decide: {len(pending)}. "
+                f"Other conflicts left: {conflicts}."
             )
         label_path = self.dataset.label_path(self.stem)
         save_label_png(label_path, self.layers.compose(), self.classes.palette())

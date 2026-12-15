@@ -14,8 +14,8 @@ from PIL import Image
 
 from src.classes import ClassSet
 from src.config import ConfigError, load_config, parse_config, resource_path
-from src.core.cleanup import HOLE, SLIVER, SPECK, small_areas
-from src.core.dataset import Dataset, image_phash, load_rgb
+from src.core.cleanup import HOLE, SLIVER, SPECK, conflict_areas, small_areas
+from src.core.dataset import Dataset, image_phash, image_size, load_rgb
 from src.core.history import History, MaskDiff
 from src.core.io import (
     Metadata,
@@ -83,6 +83,7 @@ def test_exif_rotated_jpeg_is_upright():
     rgb = load_rgb(ds.entries[2].path)
     ref = load_rgb(ds.entries[1].path)  # 000003_exif.jpg was made from 000002.png
     assert rgb.shape == ref.shape == (1080, 1920, 3)
+    assert image_size(ds.entries[2].path) == (1080, 1920)  # from the header only
     assert np.abs(rgb.astype(int) - ref.astype(int)).mean() < 6  # JPEG loss only
 
 
@@ -105,11 +106,13 @@ def test_layers_strip_conflicts_compose():
     m2 = np.zeros_like(m)
     m2[12:14, 5:15] = True
     layers.add(2, m2)
-    areas, n = layers.conflict_areas()
-    assert n == 1 and (areas > 0).sum() == 10
+    overlap = layers.conflict_mask()
+    (conflict,) = conflict_areas(layers)
+    assert conflict.area == overlap.sum() == 10
+    assert conflict.contains(5, 12) and not conflict.contains(10, 12)
     with pytest.raises(ConflictError):
         layers.compose()
-    layers.assign(areas > 0, 2)  # exclusive: class 1 loses the overlap
+    layers.assign(overlap, 2)  # exclusive: class 1 loses the overlap
     out = layers.compose()
     assert out.dtype == np.uint8 and set(np.unique(out)) == {0, 1, 2, 255}
     assert (out[15:] == 255).all() and layers.classes_at(6, 12) == [2]
@@ -193,10 +196,12 @@ def test_session_small_areas_ops_and_rejects(dataset):
     assert s.decide(pending, "reject") == 1
     assert s.suggestions == [] and s.ops[-1].type == "cleanup_reject"
     assert s.layers.cleanup_rejects[500, 105]
+    with pytest.raises(SessionError, match="Other conflicts left: 1"):
+        s.complete()  # the rejected sliver is still a conflict
     s.undo()
     assert len(s.suggestions) == 1 and not s.layers.cleanup_rejects.any()
     s.decide(s.suggestions, "accept")
-    assert s.conflicts()[1] == 0 and s.ops[-1].type == "cleanup_accept"
+    assert not s.conflicts and s.ops[-1].type == "cleanup_accept"
     # the speck is free now: it touches snow and road, so it is a suggestion
     assert [(a.kind, a.target_id) for a in s.suggestions] == [(SPECK, 1)]
 
@@ -296,11 +301,11 @@ def test_session_flow_and_restart(dataset):
     sky[290:520, 100:200] = True  # overlaps road -> a large conflict
     s.auto_label({"road": road, "sky": sky})
     states = [_masks(s)]
-    areas, n = s.conflicts()
-    assert n == 1
-    with pytest.raises(SessionError):
+    assert len(s.conflicts) == 1
+    with pytest.raises(SessionError, match="resolve first: 1"):
         s.complete()
-    s.assign(areas == 1, CLASSES.by_name("road").id)
+    assert len(s.ops) == 1  # nothing is cleaned up while large conflicts remain
+    s.assign(s.union(s.conflicts), CLASSES.by_name("road").id)
     states.append(_masks(s))
     sky_id, snow_id = CLASSES.by_name("sky").id, CLASSES.by_name("snow").id
     s.assign(s.layers.mask(sky_id).copy(), snow_id)  # "Change class" of a piece
