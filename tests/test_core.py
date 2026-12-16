@@ -14,7 +14,14 @@ from PIL import Image
 
 from src.classes import ClassSet
 from src.config import ConfigError, load_config, parse_config, resource_path
-from src.core.cleanup import HOLE, SLIVER, SPECK, conflict_areas, small_areas
+from src.core.cleanup import (
+    HOLE,
+    SLIVER,
+    SPECK,
+    connected_areas,
+    enclosed_holes,
+    small_areas,
+)
 from src.core.dataset import Dataset, image_phash, image_size, load_rgb
 from src.core.history import History, MaskDiff
 from src.core.io import (
@@ -107,7 +114,7 @@ def test_layers_strip_conflicts_compose():
     m2[12:14, 5:15] = True
     layers.add(2, m2)
     overlap = layers.conflict_mask()
-    (conflict,) = conflict_areas(layers)
+    (conflict,) = connected_areas(overlap)
     assert conflict.area == overlap.sum() == 10
     assert conflict.contains(5, 12) and not conflict.contains(10, 12)
     with pytest.raises(ConflictError):
@@ -171,6 +178,19 @@ def test_small_areas_open_rings_and_largest_piece():
     sliver = next(a for a in small_areas(one, 50) if a.kind == SLIVER)
     assert sliver.class_ids == (1, 2) and sliver.target_id == 1 and not sliver.auto
     assert two is None
+
+
+def test_enclosed_holes():
+    layers = _layers(60, 80, strip=10)
+    layers.add(1, _box(5, 60, 0, 60))  # reaches the left edge and the strip
+    layers.remove(1, _box(10, 20, 10, 20))  # a hole ...
+    layers.add(1, _box(14, 16, 14, 16))  # ... around an island
+    layers.remove(1, _box(20, 22, 20, 22))  # touches that hole diagonally only
+    layers.remove(1, _box(30, 35, 0, 5))  # open at the image edge
+    layers.remove(1, _box(45, 50, 30, 35))  # open at the ignore strip
+    layers.add(2, _box(12, 13, 12, 13))  # other classes do not matter
+    assert [hole.area for hole in enclosed_holes(layers, 1)] == [96, 4]
+    assert enclosed_holes(layers, 3) == []
 
 
 def test_session_small_areas_ops_and_rejects(dataset):

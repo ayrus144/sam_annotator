@@ -135,17 +135,18 @@ def _hole_rule(ring: Ring, covering, largest) -> Decision:
 RULES: dict[str, Rule] = {SPECK: _speck_rule, SLIVER: _sliver_rule, HOLE: _hole_rule}
 
 
-def conflict_areas(layers: LabelLayers) -> list[Area]:
-    """Find every conflict area (pixels in two or more classes), of any size.
+def connected_areas(mask: np.ndarray, connectivity: int = 8) -> list[Area]:
+    """Split a mask into its connected areas, of any size.
 
     Args:
-        layers: The label layers.
+        mask: H x W bool mask, e.g. of one class or of the conflicts.
+        connectivity: 8, or 4 to keep areas that only touch diagonally apart.
 
     Returns:
-        The 8-connected areas, sorted top-to-bottom, then left-to-right.
+        The areas, sorted top-to-bottom, then left-to-right.
     """
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        layers.conflict_mask().astype(np.uint8), connectivity=8, ltype=cv2.CV_32S
+        mask.astype(np.uint8), connectivity=connectivity, ltype=cv2.CV_32S
     )
     areas = []
     for index in range(1, count):
@@ -153,6 +154,33 @@ def conflict_areas(layers: LabelLayers) -> list[Area]:
         crop = labels[y : y + height, x : x + width] == index
         areas.append(Area(x, y, crop, _point(crop, x, y), size))
     return sorted(areas, key=_reading_order)
+
+
+def enclosed_holes(layers: LabelLayers, class_id: int) -> list[Area]:
+    """Find the holes of a class: areas completely surrounded by its pixels.
+
+    A hole can have any size and can hold labels of other classes. Areas that
+    reach the image edge or the ignore strip are not enclosed.
+
+    Args:
+        layers: The label layers.
+        class_id: The class.
+
+    Returns:
+        The holes, sorted top-to-bottom, then left-to-right.
+    """
+    height, width = layers.shape
+    bottom = height - layers.strip_px
+    # Pieces are 8-connected, so what they enclose is 4-connected.
+    outside = connected_areas(~layers.mask(class_id)[: max(0, bottom)], connectivity=4)
+    return [
+        area
+        for area in outside
+        if area.x0 > 0
+        and area.y0 > 0
+        and area.x0 + area.crop.shape[1] < width
+        and area.y0 + area.crop.shape[0] < bottom
+    ]
 
 
 def small_areas(layers: LabelLayers, max_area: int) -> list[SmallArea]:

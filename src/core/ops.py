@@ -9,6 +9,7 @@ Op types and their extra fields:
 * ``cleanup_auto``: small areas fixed automatically (no fields).
 * ``cleanup_accept`` / ``cleanup_reject``: suggestions decided (no fields).
 * ``assign``: an area given to one class; ``label`` is that class.
+* ``fill_holes``: enclosed holes given to a class; ``label`` is that class.
 * ``discard``: an area cleared; ``label`` is the class losing it, "*" for all.
 """
 

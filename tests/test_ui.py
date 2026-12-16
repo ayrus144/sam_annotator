@@ -84,30 +84,39 @@ def test_full_flow_without_model(window, monkeypatch):
     sky[560:595, 1150:1300] = True  # ... whose speck above touches sky and road
     _auto_label(w, {"road": road, "snow": snow, "sky": sky})
     layers = w.session.layers
-    assert [op.type for op in w.session.ops] == ["auto_label"]  # no cleanup yet
-    assert layers.mask(snow_id)[804, 1004] and not w._suggestions()
-    assert w.item_count.text() == "4 conflicts left"
+    assert [op.type for op in w.session.ops] == ["auto_label", "cleanup_auto"]
+    assert "2 small areas fixed" in w.statusBar().currentMessage()
+    assert layers.mask(road_id)[901, 1501] and not layers.mask(snow_id)[804, 1004]
+    assert w.session.suggestions and not w._suggestions()  # for Mark complete
+    assert w.item_count.text() == "2 conflicts left"
     assert not w.resolve_btn.isHidden() and w.accept_btn.isHidden()
 
-    # leaving edit mode does not clean up; edit mode has no review box
+    # edit mode has no review box; leaving it fixes the clear small areas
     w.enter_edit(road_id)
     assert w.review_box.isHidden()
     w.back_to_overview()
-    assert len(w.session.ops) == 1 and not w.review_box.isHidden()
+    assert len(w.session.ops) == 2 and not w.review_box.isHidden()  # nothing to fix
+    w.enter_edit(road_id)
+    speck = np.zeros((h, wd), bool)
+    speck[700:705, 700:705] = True
+    w.session.assign(speck, snow_id)
+    w.back_to_overview()
+    assert w.session.ops[-1].type == "cleanup_auto" and len(w.session.ops) == 4
+    assert "1 small area fixed" in w.statusBar().currentMessage()
+    assert layers.mask(road_id)[702, 702] and not w._suggestions()
 
     # large conflicts come first: Mark complete changes nothing
     w.mark_complete()
-    assert len(w.session.ops) == 1 and not w._reviewing
+    assert len(w.session.ops) == 4 and not w._reviewing
 
     # a conflict area: its classes are offered first
     _pick(monkeypatch, _choose("assign", road_id))
     w._on_context(QPointF(200, 620), QPoint())
-    assert len(w.session.conflicts) == 3 and w.session.ops[-1].type == "assign"
+    assert len(w.session.conflicts) == 1 and w.session.ops[-1].type == "assign"
 
-    # Mark complete fixes the clear cases and starts the review
+    # Mark complete starts the review
     w.mark_complete()
-    assert w._reviewing and w.session.ops[-1].type == "cleanup_auto"
-    assert layers.mask(road_id)[901, 1501] and not layers.mask(snow_id)[804, 1004]
+    assert w._reviewing
     assert [a.target_id for a in w._suggestions()] == [road_id]
     assert w.item_count.text() == "1 suggestion left" and w.resolve_btn.isHidden()
     assert len(w.view.canvas.outline_items) == 1  # one outline per suggestion
@@ -115,13 +124,13 @@ def test_full_flow_without_model(window, monkeypatch):
 
     # box selection, then Accept acts on the selection only
     w._on_box(QRectF(1190, 600, 30, 3))  # holds the sliver's point only
-    assert len(w._selected) == 1 and w.accept_btn.text() == "Accept selected (1)"
-    w.decide_suggestions("accept")
+    assert len(w._selected) == 1 and w.accept_btn.text() == "Accept (1)"
+    w.decide_items("accept")
     assert w.session.ops[-1].type == "cleanup_accept"
     assert len(w._suggestions()) == 1 and not w._selected  # the freed speck
     w._on_box(QRectF(0, 0, 50, 50))  # nothing inside
     assert w.accept_btn.text() == "Accept all"
-    w.decide_suggestions("accept")
+    w.decide_items("accept")
     assert not w._items() and w.review_box.isHidden()
 
     # undo / redo
@@ -208,6 +217,124 @@ def test_next_box_and_resolve_conflicts(window, monkeypatch):
     w._reviewing = True  # a new Auto label ends a running review
     _auto_label(w, {"road": road, "sky": sky})
     assert not w._reviewing
+
+
+def test_edit_mode_box_selects_pieces_of_the_class(window, monkeypatch):
+    w = window
+    road_id, sky_id = w.classes.by_name("road").id, w.classes.by_name("sky").id
+    snow_id = w.classes.by_name("snow").id
+    road, sky = np.zeros(w.session.shape, bool), np.zeros(w.session.shape, bool)
+    for x in (100, 300, 500, 700):
+        road[100:150, x : x + 50] = True
+    sky[120:200, 100:150] = True  # overlaps the first road piece: a conflict
+    _auto_label(w, {"road": road, "sky": sky})
+    layers = w.session.layers
+
+    # only pieces of the edited class are selected, the conflict is not shown
+    w.enter_edit(road_id)
+    assert w.pieces_btn.isHidden()
+    w._on_box(QRectF(50, 50, 350, 200))
+    assert len(w._selected) == 2 and len(w.view.canvas.outline_items) == 2
+    assert w.pieces_btn.text() == "Change / discard selected (2)..."
+    assert not w.pieces_btn.isHidden() and w.review_box.isHidden()
+
+    # Discard, from a selected piece: one op, and sky keeps its pixels
+    _pick(monkeypatch, _choose("discard"))
+    w._on_context(QPointF(320, 120), QPoint())
+    assert len(w.session.ops) == 2 and w.session.ops[-1].label == "road"
+    assert not layers.mask(road_id)[:, :400].any() and layers.mask(sky_id)[130, 120]
+    assert layers.mask(road_id)[120, 520] and not w._selected
+
+    # Change class, from the button
+    w._on_box(QRectF(450, 50, 350, 200))
+    _pick(monkeypatch, _choose("assign", snow_id))
+    w.change_selected_pieces()
+    assert layers.area(snow_id) == 2 * 50 * 50 and layers.is_empty(road_id)
+    w.undo()
+    assert layers.area(road_id) == 2 * 50 * 50 and layers.is_empty(snow_id)
+
+    # an unselected piece is still handled alone
+    w._on_box(QRectF(450, 50, 150, 200))
+    _pick(monkeypatch, _choose("discard"))
+    w._on_context(QPointF(720, 120), QPoint())
+    assert layers.mask(road_id)[120, 520] and not layers.mask(road_id)[120, 720]
+
+    # Esc clears the selection first; leaving edit mode drops it
+    w._on_box(QRectF(450, 50, 150, 200))
+    w._on_escape()
+    assert not w._selected and w.mode == Mode.EDIT
+    w._on_box(QRectF(450, 50, 150, 200))
+    w.back_to_overview()
+    assert not w._selected and not w.view.canvas.outline_items
+
+
+def test_fill_holes_previews(window, monkeypatch):
+    w = window
+    ids = {name: w.classes.by_name(name).id for name in ("road", "sky", "pole")}
+    road, pole = np.zeros(w.session.shape, bool), np.zeros(w.session.shape, bool)
+    road[100:400, 100:900] = True
+    for x in (200, 400, 600, 800):
+        road[200:240, x : x + 40] = False
+    pole[200:240, 400:440] = True  # the second hole holds another class
+    _auto_label(w, {"road": road, "pole": pole})
+    layers = w.session.layers
+
+    w.enter_edit(ids["pole"])
+    w.preview_holes()
+    assert "No holes in pole" in w.statusBar().currentMessage()
+    w.enter_edit(ids["road"])
+    w.preview_holes()
+    assert w.item_count.text() == "4 holes left" and len(w.session.ops) == 1
+    assert len(w.view.canvas.outline_items) == 4
+    assert not w.accept_btn.isHidden() and w.resolve_btn.isHidden()
+    centers = []
+    monkeypatch.setattr(
+        w.view, "center_on_image_point", lambda x, y, min_zoom: centers.append(x)
+    )
+    w.show_next_item()
+    w.show_next_item()
+    assert [x // 100 for x in centers] == [2, 4]
+
+    # with previews the box selects only previews, not the road piece
+    w._on_box(QRectF(0, 0, 500, 500))
+    assert len(w._selected) == 2 and w.pieces_btn.isHidden()
+    assert w.accept_btn.text() == "Accept (2)"
+    w.decide_items("accept")
+    assert w.session.ops[-1].type == "fill_holes" and w.session.ops[-1].label == "road"
+    assert layers.mask(ids["road"])[220, 220] and layers.mask(ids["road"])[220, 420]
+    assert layers.is_empty(ids["pole"]) and not w.session.conflicts  # taken quietly
+    assert w.item_count.text() == "2 holes left"
+
+    # right-click one: Reject leaves it, without an op
+    _pick(monkeypatch, _choose("reject"))
+    w._on_context(QPointF(620, 220), QPoint())
+    assert len(w.session.ops) == 2 and len(w._previews) == 1
+    assert not layers.mask(ids["road"])[220, 620]
+    _pick(monkeypatch, _choose("assign", ids["sky"]))  # ... or give it away
+    w._on_context(QPointF(820, 220), QPoint())
+    assert layers.mask(ids["sky"])[220, 820] and w.review_box.isHidden()
+
+    # without previews the box selects pieces again
+    w._on_box(QRectF(0, 0, 1000, 500))
+    assert len(w._selected) == 1 and not w.pieces_btn.isHidden()
+
+    # Esc: selection, then previews, then edit mode; a mask change drops them
+    w.preview_holes()
+    assert len(w._previews) == 2 and not w._selected
+    w._on_box(QRectF(0, 0, 1000, 500))
+    w._on_escape()
+    assert len(w._previews) == 2 and not w._selected
+    w._on_escape()
+    assert not w._previews and w.mode == Mode.EDIT
+    w.preview_holes()
+    w.undo()
+    assert not w._previews
+    w.undo()
+    assert layers.mask(ids["pole"])[220, 420]
+    w.preview_holes()
+    w._on_escape()
+    w._on_escape()
+    assert w.mode == Mode.OVERVIEW and w.review_box.isHidden()
 
 
 def test_images_covered_by_the_ignore_region_are_skipped(app, tmp_path, monkeypatch):

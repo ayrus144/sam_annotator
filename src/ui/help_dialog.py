@@ -24,9 +24,9 @@ GESTURES = (
         "Accept, reject, change class or discard it",
     ),
     (
-        "Overview",
+        "Anywhere",
         "Accept / Reject / Resolve buttons",
-        "Decide every suggestion or conflict (or the selected ones)",
+        "Decide every suggestion, conflict or preview (or the selected ones)",
     ),
     ("Overview", "N", "Show the next conflict or suggestion"),
     ("Overview", "Double-click a label", "Edit that class"),
@@ -39,7 +39,24 @@ GESTURES = (
     ("Overview", "Right-drag a box", "Select the conflicts or suggestions inside it"),
     ("Overview", "Esc", "Clear the selection"),
     ("Edit", "Right-click a piece of the class", "Change its class, or discard it"),
-    ("Edit", "Esc", "Back to the overview"),
+    (
+        "Edit",
+        "Right-drag a box",
+        "Select the previews inside it, or without previews the pieces of the class",
+    ),
+    ("Edit", "Fill holes", "Preview the holes of the class, to accept or reject"),
+    ("Edit", "N", "Show the next preview"),
+    ("Edit", "Back to overview", "Leave edit mode; clear small areas are fixed"),
+    (
+        "Edit",
+        "Right-click a selected piece, or Change / discard selected",
+        "Change the class of every selected piece, or discard them",
+    ),
+    (
+        "Edit",
+        "Esc",
+        "Clear the selection, then the previews, then back to the overview",
+    ),
 )
 
 

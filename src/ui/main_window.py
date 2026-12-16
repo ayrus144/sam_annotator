@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from enum import Enum
 
 import numpy as np
@@ -26,7 +26,15 @@ from PyQt5.QtWidgets import (
 
 from ..classes import ClassSet
 from ..config import AppConfig, resource_path
-from ..core.cleanup import HOLE, SLIVER, SPECK, Area, SmallArea
+from ..core.cleanup import (
+    HOLE,
+    SLIVER,
+    SPECK,
+    Area,
+    SmallArea,
+    connected_areas,
+    enclosed_holes,
+)
 from ..core.dataset import Dataset, ignore_problem
 from ..core.io import Metadata, ensure_classes_copy
 from ..core.masks import bbox, component_at
@@ -55,11 +63,16 @@ OVERVIEW_HELP = (
 )
 EDIT_HELP = (
     "Other labels are hidden. Right-click\na piece to change its class or\n"
-    "discard it. Prompting tools arrive\nin the next phase."
+    "discard it; right-drag a box to\nselect several. Prompting tools\n"
+    "arrive in the next phase."
 )
 SUGGESTION_HELP = (
     "Outlines: green = add, red = clear,\nyellow = selected (right-drag a box).\n"
     "Then press Mark complete again."
+)
+PREVIEW_HELP = (
+    "Accept fills them, also where other\nclasses have labels. Right-drag a box\n"
+    "to select some. Esc cancels."
 )
 CONFLICT_HELP = "Hatched areas. Right-drag a box to\nselect some (outlined yellow)."
 ADD_COLOR, CLEAR_COLOR = QColor(40, 255, 40), QColor(255, 40, 40)
@@ -111,6 +124,7 @@ class MainWindow(QMainWindow):
         self._auto_pending: str | None = None
         self._reviewing = False  # suggestions are shown (started by Mark complete)
         self._selected: list[Area] = []
+        self._previews: list[Area] = []  # edit mode: holes that could be filled
         self._menu_area: np.ndarray | None = None  # outlined while its menu is open
         self._next_index = -1
         self.loading_dialog: QProgressDialog | None = None
@@ -187,7 +201,7 @@ class MainWindow(QMainWindow):
         return _column(self.auto_btn, self.complete_btn, _hint(OVERVIEW_HELP))
 
     def _build_edit_page(self) -> QLayout:
-        """Title of the edited class, Mark incomplete and Back."""
+        """Edited class, its selected pieces, Mark incomplete and Back."""
         self.edit_title = QLabel()
         self.edit_title.setFont(self.title_font)
         self.incomplete_btn = QPushButton("Mark incomplete")
@@ -197,16 +211,28 @@ class MainWindow(QMainWindow):
         )
         self.incomplete_btn.toggled.connect(self._on_incomplete_toggled)
         back = _button("Back to overview", self.back_to_overview, "Esc")
-        return _column(self.edit_title, self.incomplete_btn, back, _hint(EDIT_HELP))
+        self.fill_btn = _button(
+            "Fill holes...", self.preview_holes, "Preview the holes in this class"
+        )
+        self.pieces_btn = _button("", self.change_selected_pieces)
+        self.pieces_btn.setToolTip("Change the class of these pieces, or discard them")
+        return _column(
+            self.edit_title,
+            self.incomplete_btn,
+            self.fill_btn,
+            back,
+            _hint(EDIT_HELP),
+            self.pieces_btn,
+        )
 
     def _build_review_box(self) -> QWidget:
-        """Counter and buttons for the conflicts or suggestions to go through."""
+        """Counter and buttons for the conflicts, suggestions or previews."""
         self.item_count = QLabel()
         self.item_count.setStyleSheet("color: #b0329b; font-weight: bold;")
         self.item_hint = _hint("")
         self.next_item_btn = _button("", self.show_next_item, "N")
-        self.accept_btn = _button("", lambda: self.decide_suggestions("accept"))
-        self.reject_btn = _button("", lambda: self.decide_suggestions("reject"))
+        self.accept_btn = _button("", lambda: self.decide_items("accept"))
+        self.reject_btn = _button("", lambda: self.decide_items("reject"))
         self.reject_btn.setToolTip("Keep these areas as they are")
         self.resolve_btn = _button("", self.resolve_conflicts)
         self.resolve_btn.setToolTip(
@@ -315,7 +341,8 @@ class MainWindow(QMainWindow):
             self.cfg.small_area_below,
         )
         self.mode, self.edit_class_id = Mode.OVERVIEW, None
-        self._reviewing, self._selected, self._next_index = False, [], -1
+        self._reviewing, self._next_index = False, -1
+        self._selected, self._previews = [], []
         self.view.canvas.set_image(rgb_qimage(self.session.rgb))
         self.view.fit()
         self._refresh()
@@ -516,8 +543,11 @@ class MainWindow(QMainWindow):
             return
         self.session.auto_label(payload["masks"])
         self._reviewing = False
+        fixed = self.session.cleanup_auto()
         self._after_change()
         message = f"Auto label finished in {payload['seconds']:.1f} s"
+        if fixed:
+            message += f"; {_fixed_text(fixed)}"
         self.statusBar().showMessage(message, MESSAGE_MS)
 
     # ================================================================== modes
@@ -529,15 +559,21 @@ class MainWindow(QMainWindow):
         if self.session is None:
             return
         self.mode, self.edit_class_id = Mode.EDIT, class_id
-        self._reviewing, self._selected = False, []
+        self._reviewing, self._selected, self._previews = False, [], []
         self._refresh()
 
     def back_to_overview(self) -> None:
-        """Leave edit mode."""
+        """Leave edit mode, fixing the clear small areas automatically.
+
+        The suggestions wait for Mark complete.
+        """
         if self.mode != Mode.EDIT:
             return
         self.mode, self.edit_class_id = Mode.OVERVIEW, None
-        self._refresh()
+        fixed = self.session.cleanup_auto()
+        self._after_change()
+        if fixed:
+            self.statusBar().showMessage(_fixed_text(fixed), MESSAGE_MS)
 
     def show_help(self) -> None:
         """Show every gesture and shortcut."""
@@ -564,9 +600,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(done, MESSAGE_MS)
 
     def _on_escape(self) -> None:
-        """Esc: clear the selection, else leave edit mode."""
+        """Esc: clear the selection, else cancel the previews, else leave edit mode."""
         if self._selected:
             self.clear_selection()
+        elif self._previews:
+            self._previews = []
+            self._refresh()
         else:
             self.back_to_overview()
 
@@ -589,7 +628,10 @@ class MainWindow(QMainWindow):
             self.enter_edit(hits[-1])
 
     def _on_context(self, pos: QPointF, global_pos: QPoint) -> None:
-        """Right click: the menu of the suggestion, conflict area or piece there."""
+        """Right click: the menu of the preview, suggestion, conflict or piece there.
+
+        In edit mode, a selected area opens the menu of the whole selection.
+        """
         pixel = self._pixel(pos)
         if pixel is None:
             return
@@ -604,6 +646,15 @@ class MainWindow(QMainWindow):
             if conflict is not None:
                 self._conflict_menu([conflict], global_pos)
                 return
+        in_selection = any(area.contains(x, y) for area in self._selected)
+        preview = next((a for a in self._previews if a.contains(x, y)), None)
+        if preview is not None:
+            holes = self._selected if in_selection else [preview]
+            self._preview_menu(holes, global_pos)
+            return
+        if self.mode == Mode.EDIT and in_selection:
+            self._selected_pieces_menu(global_pos)
+            return
         self._piece_menu(x, y, global_pos)
 
     def _suggestion_menu(self, area: SmallArea, global_pos: QPoint) -> None:
@@ -617,6 +668,24 @@ class MainWindow(QMainWindow):
             can_discard=area.kind != HOLE,
         )
         self._run_menu(menu, self.session.union([area]), global_pos, [area])
+
+    def _preview_menu(self, holes: list[Area], global_pos: QPoint) -> None:
+        """Accept / Reject / Change class for previewed holes."""
+        area = self.session.union(holes)
+        count, pixels = len(holes), sum(hole.area for hole in holes)
+        edited = self.classes.by_id(self.edit_class_id).name
+        header = f"{count} {_plural(count, 'hole')} in {edited} ({pixels} px)"
+        if inside := self.session.layers.classes_in(area):
+            names = ", ".join(self.classes.by_id(cid).name for cid in inside)
+            header += f", now {names}"
+        menu = area_menu(
+            self,
+            header,
+            self.classes,
+            accept_text=f"Accept: {edited}",
+            can_discard=False,
+        )
+        self._run_menu(menu, area, global_pos, holes)
 
     def _conflict_menu(self, conflicts: list[Area], global_pos: QPoint) -> None:
         """The overlapping classes, Change class and Discard for conflict areas."""
@@ -646,12 +715,29 @@ class MainWindow(QMainWindow):
             area_menu(self, header, self.classes), piece, global_pos, class_id=class_id
         )
 
+    def _selected_pieces_menu(self, global_pos: QPoint) -> None:
+        """Change class / Discard for the selected pieces of the edited class."""
+        owner = self.classes.by_id(self.edit_class_id)
+        count, pixels = len(self._selected), sum(p.area for p in self._selected)
+        header = f"{count} {owner.name} {_plural(count, 'piece')} ({pixels} px)"
+        self._run_menu(
+            area_menu(self, header, self.classes),
+            self.session.union(self._selected),
+            global_pos,
+            class_id=owner.id,
+        )
+
+    def change_selected_pieces(self) -> None:
+        """Open the menu of the selected pieces below their button (edit mode)."""
+        if self.mode == Mode.EDIT and self._selected and not self._previews:
+            self._selected_pieces_menu(_below(self.pieces_btn))
+
     def _run_menu(
         self,
         menu: QMenu,
         area: np.ndarray,
         global_pos: QPoint,
-        suggestions: Iterable[SmallArea] = (),
+        items: Sequence[Area] = (),
         class_id: int | None = None,
     ) -> None:
         """Show a menu with its area outlined, then apply the chosen action.
@@ -660,7 +746,7 @@ class MainWindow(QMainWindow):
             menu: The menu (see ``area_menu``).
             area: H x W bool mask the menu acts on.
             global_pos: Where to open the menu.
-            suggestions: The suggestion(s) behind the area, for Accept / Reject.
+            items: The suggestions or previews behind the area, if any.
             class_id: For Discard: the only class losing the area (None = all).
         """
         self._menu_area = area
@@ -676,16 +762,23 @@ class MainWindow(QMainWindow):
         elif choice[0] == "discard":
             self.session.discard(area, class_id)
         else:
-            self.session.decide(list(suggestions), choice[0])
-        self._after_change()
+            self._decide(items, choice[0])
+            return
+        self._after_change(decided=items)
 
     def _on_box(self, rect: QRectF) -> None:
-        """Right-drag box (overview): select the conflicts or suggestions inside."""
-        if self.mode != Mode.OVERVIEW or self.session is None:
+        """Right-drag box: select the areas whose innermost point is inside.
+
+        Overview: conflicts or suggestions. Edit mode: previews if there are any,
+        else pieces of the edited class.
+        """
+        if self.session is None:
             return
-        self._selected = [
-            area for area in self._items() if rect.contains(QPointF(*area.point))
-        ]
+        if self.mode == Mode.EDIT and not self._previews:
+            areas = connected_areas(self.session.layers.mask(self.edit_class_id))
+        else:
+            areas = self._items()
+        self._selected = [a for a in areas if rect.contains(QPointF(*a.point))]
         self._refresh()
 
     def clear_selection(self) -> None:
@@ -708,23 +801,45 @@ class MainWindow(QMainWindow):
         return self.session.suggestions if self._reviewing else []
 
     def _items(self) -> Sequence[Area]:
-        """What the review box goes through: suggestions, else conflicts."""
-        if self.session is None or self.mode != Mode.OVERVIEW:
+        """What the review box goes through.
+
+        Edit mode: the previews. Overview: the suggestions, else the conflicts.
+        """
+        if self.session is None:
             return []
+        if self.mode == Mode.EDIT:
+            return self._previews
         return self._suggestions() or self.session.conflicts
 
-    def decide_suggestions(self, decision: str) -> None:
-        """Accept or reject the selected suggestions, else every one."""
-        if self.session is None or not (suggestions := self._suggestions()):
+    def preview_holes(self) -> None:
+        """Outline every hole of the edited class, to accept or reject."""
+        if self.session is None or self.mode != Mode.EDIT:
             return
-        self.session.decide(self._selected or suggestions, decision)
-        self._after_change()
+        self._previews = enclosed_holes(self.session.layers, self.edit_class_id)
+        self._selected, self._next_index = [], -1
+        if not self._previews:
+            name = self.classes.by_id(self.edit_class_id).name
+            self.statusBar().showMessage(f"No holes in {name}", MESSAGE_MS)
+        self._refresh()
+
+    def decide_items(self, decision: str) -> None:
+        """Accept or reject the selected suggestions or previews, else every one."""
+        if items := self._previews or (self.session and self._suggestions()):
+            self._decide(self._selected or items, decision)
+
+    def _decide(self, items: Sequence[Area], decision: str) -> None:
+        """Accept or reject suggestions (overview) or previews (edit mode)."""
+        if self.mode == Mode.OVERVIEW:
+            self.session.decide(list(items), decision)
+        elif decision == "accept":
+            holes = self.session.union(items)
+            self.session.assign(holes, self.edit_class_id, op_type="fill_holes")
+        self._after_change(decided=items)
 
     def resolve_conflicts(self) -> None:
         """Menu giving the selected conflicts, else every one, to one class."""
         if conflicts := self._selected or self._items():
-            corner = self.resolve_btn.rect().bottomLeft()
-            self._conflict_menu(conflicts, self.resolve_btn.mapToGlobal(corner))
+            self._conflict_menu(conflicts, _below(self.resolve_btn))
 
     def show_next_item(self) -> None:
         """Zoom to the next conflict or suggestion."""
@@ -779,8 +894,16 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(self, title, question) == QMessageBox.Yes
 
     # ================================================================== refresh
-    def _after_change(self) -> None:
-        """The masks changed: drop the selection, then redraw."""
+    def _after_change(self, decided: Sequence[Area] = ()) -> None:
+        """The masks changed: drop the selection and stale previews, then redraw.
+
+        Args:
+            decided: The items just decided. The other previews stay, because
+                holes do not affect each other. Without it every preview goes:
+                the change may have opened or moved the holes.
+        """
+        done = {id(area) for area in decided}
+        self._previews = [p for p in self._previews if done and id(p) not in done]
         self._selected = []
         self._refresh()
 
@@ -820,6 +943,7 @@ class MainWindow(QMainWindow):
             for area in self._suggestions()
             if id(area) not in selected
         ]
+        colored += [(a, ADD_COLOR) for a in self._previews if id(a) not in selected]
         outlines = [
             (outline_path(area.crop, area.x0, area.y0), color)
             for area, color in colored
@@ -834,18 +958,25 @@ class MainWindow(QMainWindow):
         """Counter and buttons for the current items; hidden without items."""
         count = len(self._items())
         self.review_box.setVisible(count > 0)
-        is_suggestion = bool(self._suggestions())
-        noun = "suggestion" if is_suggestion else "conflict"
+        if self._previews:
+            noun, hint = "hole", PREVIEW_HELP
+        elif self._suggestions():
+            noun, hint = "suggestion", SUGGESTION_HELP
+        else:
+            noun, hint = "conflict", CONFLICT_HELP
+        is_conflict = noun == "conflict"
         self.item_count.setText(f"{count} {_plural(count, noun)} left")
-        self.item_hint.setText(SUGGESTION_HELP if is_suggestion else CONFLICT_HELP)
+        self.item_hint.setText(hint)
         self.next_item_btn.setText(f"Show next {noun}")
-        which = f"selected ({len(self._selected)})" if self._selected else "all"
+        selected = len(self._selected)
+        which = f"({selected})" if selected else "all"  # short: two buttons in a row
         self.accept_btn.setText(f"Accept {which}")
         self.reject_btn.setText(f"Reject {which}")
+        which = f"selected ({selected})" if selected else "all"
         self.resolve_btn.setText(f"Resolve {which}...")
-        self.accept_btn.setVisible(is_suggestion)
-        self.reject_btn.setVisible(is_suggestion)
-        self.resolve_btn.setVisible(not is_suggestion)
+        self.accept_btn.setVisible(not is_conflict)
+        self.reject_btn.setVisible(not is_conflict)
+        self.resolve_btn.setVisible(is_conflict)
 
     def _refresh_overview(self) -> None:
         """Mark complete and Auto label states."""
@@ -856,7 +987,10 @@ class MainWindow(QMainWindow):
         self.auto_btn.setToolTip(self.model_error or AUTO_LABEL_TIP)
 
     def _refresh_edit(self) -> None:
-        """Edited class title and its incomplete flag."""
+        """Edited class title, its incomplete flag and the selection button."""
+        count = len(self._selected)
+        self.pieces_btn.setVisible(count > 0 and not self._previews)
+        self.pieces_btn.setText(f"Change / discard selected ({count})...")
         edited = self.classes.by_id(self.edit_class_id)
         self.edit_title.setText(f"Editing: {edited.name}")
         self.incomplete_btn.blockSignals(True)
@@ -870,6 +1004,11 @@ def _button(text: str, on_click, tooltip: str = "") -> QPushButton:
     button.setToolTip(tooltip)
     button.clicked.connect(on_click)
     return button
+
+
+def _below(button: QPushButton) -> QPoint:
+    """Screen position just below a button, to open its menu."""
+    return button.mapToGlobal(button.rect().bottomLeft())
 
 
 def _column(*widgets: QWidget) -> QVBoxLayout:
@@ -902,6 +1041,11 @@ def _breakable(text: str) -> str:
     of widening the side panel.
     """
     return ZERO_WIDTH_SPACE.join(text)
+
+
+def _fixed_text(count: int) -> str:
+    """Status text for small areas fixed automatically."""
+    return f"{count} small {_plural(count, 'area')} fixed automatically"
 
 
 def _plural(count: int, noun: str) -> str:

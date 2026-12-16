@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from ..classes import ClassSet
-from .cleanup import SLIVER, Area, SmallArea, conflict_areas, small_areas
+from .cleanup import SLIVER, Area, SmallArea, connected_areas, small_areas
 from .dataset import Dataset, image_phash, load_rgb
 from .history import History, MaskDiff
 from .io import (
@@ -208,22 +208,24 @@ class ImageSession:
             "auto_label", ALL_LABELS, (0, 0, width, height), edit, variant="semantic"
         )
 
-    def assign(self, area: np.ndarray, class_id: int) -> Op:
-        """Give an area to one class only (an ``assign`` op).
+    def assign(self, area: np.ndarray, class_id: int, op_type: str = "assign") -> Op:
+        """Give an area to one class only, so it never causes a conflict.
 
         Used for a conflict area given to one of its classes and for "Change
-        class" of a piece, a conflict area or a suggestion.
+        class" of a piece, a conflict area or a suggestion. Every edit-mode tool
+        that adds pixels to the edited class has to use it too.
 
         Args:
             area: H x W bool mask.
             class_id: The class that gets the pixels.
+            op_type: The op type to record, e.g. ``fill_holes``.
 
         Returns:
             The op.
         """
         name = self.classes.by_id(class_id).name
         edit = partial(self.layers.assign, area, class_id)
-        return self._commit("assign", name, bbox(area), edit)
+        return self._commit(op_type, name, bbox(area), edit)
 
     def discard(self, area: np.ndarray, class_id: int | None = None) -> Op:
         """Clear an area from one class, or from every class (a ``discard`` op).
@@ -317,7 +319,7 @@ class ImageSession:
     def conflicts(self) -> list[Area]:
         """Areas in two or more classes, cached until the next change."""
         if self._conflicts is None:
-            self._conflicts = conflict_areas(self.layers)
+            self._conflicts = connected_areas(self.layers.conflict_mask())
         return self._conflicts
 
     @property
