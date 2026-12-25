@@ -11,6 +11,14 @@ Op types and their extra fields:
 * ``assign``: an area given to one class; ``label`` is that class.
 * ``fill_holes``: enclosed holes given to a class; ``label`` is that class.
 * ``discard``: an area cleared; ``label`` is the class losing it, "*" for all.
+* ``ignore_artifact_update``: labels cleared from a changed ignored-artifact
+  region (no fields).
+* ``track``: a tracker preview accepted or removed in edit mode; ``label`` is the
+  edited class; ``action`` (``add`` / ``remove``), ``points`` (``[x, y, 1|0]``),
+  ``box`` (``[x1, y1, x2, y2]`` or None), ``candidate`` (0-2).
+* ``text``: objects of a text query; ``action``, ``prompt``, ``variant``
+  (``objects`` / ``region``).
+* ``exemplar``: objects similar to a box; ``action``, ``box``, ``variant``.
 """
 
 from __future__ import annotations

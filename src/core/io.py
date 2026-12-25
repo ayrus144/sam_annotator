@@ -78,7 +78,7 @@ def now_iso() -> str:
 
 # ---------------------------------------------------------------------- label PNG
 def save_label_png(path: Path, composed: np.ndarray, palette: list[int]) -> None:
-    """Write a palette ("P") PNG: 0 unlabelled, class ids, 255 ignore strip.
+    """Write a palette ("P") PNG: 0 unlabelled, class ids, 255 ignored-artifact region.
 
     Args:
         path: Destination PNG.
@@ -185,7 +185,7 @@ class Metadata:
         self.path = Path(path)
         self.data = data or {
             "model": {},
-            "ignore": {},
+            "ignore_artifact": {},
             "images": {},
         }
         self.data.setdefault("images", {})
@@ -220,9 +220,9 @@ class Metadata:
         """Record which model and device produced the labels."""
         self.data["model"] = dict(model_info)
 
-    def set_ignore(self, strip_px: int) -> None:
-        """Record the ignore strip height and its label value."""
-        self.data["ignore"] = {"bottom_strip_px": strip_px, "value": IGNORE_VALUE}
+    def set_ignore_artifact(self, rules: list[dict[str, Any]]) -> None:
+        """Record the ignore-artifact rules (as in the config) and their label value."""
+        self.data["ignore_artifact"] = {"rules": list(rules), "value": IGNORE_VALUE}
 
     def image(self, stem: str) -> dict[str, Any] | None:
         """The record of one image, or None if it was never saved."""

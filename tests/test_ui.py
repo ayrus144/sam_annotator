@@ -154,6 +154,8 @@ def test_full_flow_without_model(window, monkeypatch):
     assert w.mode == Mode.EDIT and w.edit_title.text() == "Editing: snow"
     w.incomplete_btn.setChecked(True)
     assert "snow" in w.session.incomplete
+    row = [c.name for c in w.classes].index("snow")
+    assert w.class_panel.item(row).text().endswith("(incomplete)")
     _pick(monkeypatch, _choose("discard"))
     w._on_context(QPointF(200, 560), QPoint())
     assert not w.session.layers.mask(snow_id).any()
@@ -582,3 +584,253 @@ def test_loading_dialog_follows_the_worker(window):
     w.worker.loaded.emit(info)
     assert w.loading_dialog is None and w.model_ready and w.auto_btn.isEnabled()
     assert w.statusBar().currentMessage() == ""
+
+
+class _RecordingWorker:
+    """Stands in for the model worker: records submitted jobs."""
+
+    def __init__(self):
+        self.jobs, self.cancelled = [], []
+
+    def submit(self, kind, gen=0, channel=None, prefetch=False, **args):
+        self.jobs.append((kind, gen, args))
+
+    def cancel(self, channel):
+        self.cancelled.append(channel)
+
+    def stop(self):
+        pass
+
+
+@pytest.fixture
+def prompting(window):
+    window.worker = _RecordingWorker()
+    window.model_ready = True
+    return window
+
+
+def _deliver(w, kind, result, token=None):
+    """Send the result of the last job of ``kind`` back to the window."""
+    _, gen, args = next(job for job in reversed(w.worker.jobs) if job[0] == kind)
+    request = {k: v for k, v in args.items() if k != "rgb"}
+    payload = {"key": args["key"], "result": result, "request": request}
+    w._on_result(kind, gen if token is None else token, payload)
+
+
+def _candidates(shape, boxes):
+    from types import SimpleNamespace
+
+    masks = np.zeros((len(boxes), *shape), bool)
+    for i, (y1, y2, x1, x2) in enumerate(boxes):
+        masks[i, y1:y2, x1:x2] = True
+    return SimpleNamespace(masks=masks, iou=np.array([0.2, 0.9, 0.5]))
+
+
+def test_point_prompts_candidates_and_accept(prompting, monkeypatch):
+    from src.ui.interaction import POINT
+
+    w = prompting
+    road_id, sky_id = w.classes.by_name("road").id, w.classes.by_name("sky").id
+    sky = np.zeros(w.session.shape, bool)
+    sky[:400] = True
+    _auto_label(w, {"sky": sky})
+    w.enter_edit(road_id)
+    assert w.prompt.tool == POINT and w.prompts_box.isEnabled()
+    assert w.text_row.isHidden()
+
+    zoom = w.view.zoom()
+    w._on_click(QPointF(300.4, 200.2))
+    assert w.prompt.prompts.points == [(300.4, 200.2, 1)]
+    kind, first_token, args = w.worker.jobs[-1]
+    assert kind == "track" and args["points"] == [[300.4, 200.2, 1]]
+    w._on_double_click(QPointF(300.4 + 5 / zoom, 200.2))  # 5 screen px: the point
+    assert w.prompt.prompts.points == [(300.4, 200.2, 0)]
+    assert not w.prompt.prompts.is_ready() and w.prompt.preview is None
+    w._on_click(QPointF(300.4 + 15 / zoom, 200.2))  # 15 screen px: a new point
+    assert len(w.prompt.prompts.points) == 2
+    assert len(w.prompt_layer.point_items) == 2
+
+    shape = w.session.shape
+    stale = _candidates(shape, [(0, 9, 0, 9)] * 3)
+    _deliver(w, "track", stale, token=first_token)  # an older request: dropped
+    assert w.prompt.preview is None
+    _deliver(
+        w,
+        "track",
+        _candidates(
+            shape, [(150, 250, 250, 350), (100, 300, 200, 400), (0, 500, 0, 600)]
+        ),
+    )
+    assert w.prompt.preview.index == 1  # the best predicted IoU
+    assert w.preview_label.text() == "Candidate 2 of 3 (Up/Down)"
+    assert w.item_count.text() == "1 candidate left"
+    assert len(w.view.canvas.outline_items) == 1
+    assert not w.prompt_layer.fill_item.pixmap().isNull()
+    w.cycle_preview(+1)
+    w.cycle_preview(+1)
+    w.cycle_preview(-1)
+    assert w.prompt.preview.index == 2
+
+    w.decide_items("accept")
+    op = w.session.ops[-1]
+    assert (op.type, op.label, op.data["action"], op.data["candidate"]) == (
+        "track",
+        "road",
+        "add",
+        2,
+    )
+    assert [point[2] for point in op.data["points"]] == [0, 1]
+    assert op.data["points"][0] == [300.4, 200.2, 0] and op.data["box"] is None
+    layers = w.session.layers
+    assert layers.mask(road_id)[450, 550] and not layers.mask(sky_id)[300, 300]
+    assert not w.prompt.has_state() and w.review_box.isHidden()
+    assert w.prompt_layer.fill_item.pixmap().isNull() and not w.prompt_layer.point_items
+
+    # undo keeps a prompt preview (it does not depend on the masks)
+    w._on_click(QPointF(1000, 300))
+    _deliver(w, "track", _candidates(shape, [(280, 320, 980, 1020)] * 3))
+    w.undo()
+    assert w.prompt.preview is not None and layers.is_empty(road_id)
+    w._on_escape()
+    assert not w.prompt.has_state() and w.mode == Mode.EDIT
+    w._on_escape()
+    assert w.mode == Mode.OVERVIEW
+
+
+def test_box_exemplar_objects_and_remove(prompting, monkeypatch):
+    from types import SimpleNamespace
+
+    from src.ui.interaction import BOX
+
+    w = prompting
+    road_id = w.classes.by_name("road").id
+    road = np.zeros(w.session.shape, bool)
+    road[600:900, :] = True
+    _auto_label(w, {"road": road})
+    w.enter_edit(road_id)
+
+    # Point tool: right-drag still selects pieces
+    w._on_box(QRectF(0, 500, 1920, 500))
+    assert len(w._selected) == 1 and w.prompt.prompts.box is None
+    w._on_escape()
+
+    w.set_tool(BOX)
+    assert "Right-drag" in w.tool_hint.text()
+    w._on_box(QRectF(100, 100, 200, 150))
+    assert w.prompt.prompts.box == (100, 100, 300, 250) and not w._selected
+    assert w.worker.jobs[-1][2]["box"] == [100, 100, 300, 250]
+    assert w.prompt_layer.box_item.isVisible()
+    w._on_box(QRectF(0, 1000, 1920, 80))  # inside the ignored-artifact band only
+    assert w.prompt.prompts.box == (100, 100, 300, 250)
+    assert "ignored" in w.statusBar().currentMessage()
+
+    # right-click inside the box (nothing else there): Find similar
+    _pick(monkeypatch, _choose("exemplar"))
+    w._on_context(QPointF(150, 150), QPoint())
+    kind, _, args = w.worker.jobs[-1]
+    assert kind == "detect" and args["box"] == [100, 100, 300, 250]
+    instances = np.zeros((3, *w.session.shape), bool)
+    instances[0, 120:200, 120:200] = True
+    instances[1, 650:700, 500:600] = True  # on road
+    instances[2, 300:350, 1500:1600] = True
+    semantic = np.zeros(w.session.shape, np.float32)
+    _deliver(w, "detect", SimpleNamespace(instances=instances, semantic=semantic))
+    assert w.preview_label.text() == "Objects: 3 objects\nUp/Down: Region"
+    assert w.item_count.text() == "3 objects left"
+    assert w.accept_btn.text() == "Accept all"
+
+    # right-click an object on road: Remove from road (an exemplar op)
+    actions = []
+
+    def remove(found):
+        actions.extend(a.data() for a in found)
+        return _choose("remove")(found)
+
+    _pick(monkeypatch, remove)
+    w._on_context(QPointF(550, 675), QPoint())
+    assert ("assign", road_id) not in actions  # no Change class for prompt objects
+    op = w.session.ops[-1]
+    assert (op.type, op.data["action"], op.data["variant"]) == (
+        "exemplar",
+        "remove",
+        "objects",
+    )
+    assert op.data["box"] == [100, 100, 300, 250]
+    assert not w.session.layers.mask(road_id)[675, 550]
+    assert len(w.prompt.preview.areas) == 2
+
+    # one selected object, then Accept (1); Reject all ends the preview, no op
+    w.set_tool("point")
+    w._on_box(QRectF(1400, 250, 300, 150))
+    assert w.accept_btn.text() == "Accept (1)"
+    w.decide_items("accept")
+    assert w.session.layers.mask(road_id)[320, 1550] and len(w.session.ops) == 3
+    w.decide_items("reject")
+    assert w.prompt.preview is None and len(w.session.ops) == 3
+    assert not w.prompt.prompts.points and w.prompt.prompts.box is None
+
+
+def test_text_prompt_and_typing_keeps_shortcuts_away(prompting, monkeypatch):
+    from types import SimpleNamespace
+
+    from PyQt5.QtTest import QTest
+
+    from src.ui.interaction import TEXT_TOOL
+
+    w = prompting
+    road_id = w.classes.by_name("road").id
+    w.show()
+    w.activateWindow()
+    w.enter_edit(road_id)
+    w._on_click(QPointF(500, 500))  # a point, then the text query clears it
+    w.set_tool(TEXT_TOOL)
+    assert not w.text_row.isHidden()
+    w.text_field.setFocus()
+    QTest.keyClicks(w.text_field, "n 3")  # N, space and a class number
+    assert w.text_field.text() == "n 3" and w.edit_class_id == road_id
+    w.text_field.setText("tree trunk")
+    w.run_text()
+    kind, _, args = w.worker.jobs[-1]
+    assert kind == "detect" and args["text"] == "tree trunk"
+    assert not w.prompt.prompts.points
+    empty = np.zeros((0, *w.session.shape), bool)
+    semantic = np.zeros(w.session.shape, np.float32)
+    semantic[100:200, 100:300] = 0.9
+    _deliver(w, "detect", SimpleNamespace(instances=empty, semantic=semantic))
+    assert w.preview_label.text() == "Region: 1 object\nUp/Down: Objects"
+    w.decide_items("accept")
+    op = w.session.ops[-1]
+    assert (op.type, op.data["prompt"], op.data["variant"]) == (
+        "text",
+        "tree trunk",
+        "region",
+    )
+
+    _deliver(w, "detect", SimpleNamespace(instances=empty, semantic=semantic * 0))
+    assert w.prompt.preview is None  # stale token anyway
+    w.run_text()
+    _deliver(w, "detect", SimpleNamespace(instances=empty, semantic=semantic * 0))
+    assert w.prompt.preview is None and "Nothing found" in (
+        w.statusBar().currentMessage()
+    )
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a))
+    w._on_job_failed("detect", w.prompt.token - 1, "old")
+    w._on_job_failed("detect", w.prompt.token, "boom")
+    assert len(warnings) == 1
+
+
+def test_prompts_need_the_model_and_visible_pixels(window):
+    w = window
+    w.enter_edit(w.classes.by_name("road").id)
+    assert not w.prompts_box.isEnabled()
+    w._on_click(QPointF(500, 500))
+    assert not w.prompt.prompts.points
+    w.worker, w.model_ready = _RecordingWorker(), True
+    w._on_click(QPointF(500, 1070))  # in the ignored-artifact band
+    assert not w.prompt.prompts.points and "ignored" in (w.statusBar().currentMessage())
+    # Fill holes drops the prompts and returns to the Point tool
+    w.set_tool("box")
+    w._on_box(QRectF(10, 10, 100, 100))
+    w.preview_holes()
+    assert w.prompt.tool == "point" and not w.prompt.has_state()

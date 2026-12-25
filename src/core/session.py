@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -14,6 +14,7 @@ from ..classes import ClassSet
 from .cleanup import SLIVER, Area, SmallArea, connected_areas, small_areas
 from .dataset import Dataset, image_phash, load_rgb
 from .history import History, MaskDiff
+from .ignore_artifact import IgnoreArtifactRule, build_ignore_artifact_mask, mask_digest
 from .io import (
     Metadata,
     load_image_state,
@@ -25,6 +26,7 @@ from .layers import LabelLayers
 from .masks import bbox
 from .ops import ALL_LABELS, Op
 
+IGNORE_ARTIFACT_UPDATE = "ignore_artifact_update"
 DECISIONS = {"accept": "cleanup_accept", "reject": "cleanup_reject"}
 MAX_CLEANUP_PASSES = 5
 
@@ -81,20 +83,22 @@ class ImageSession:
         metadata: Metadata,
         classes: ClassSet,
         stem: str,
-        strip_px: int,
+        ignore_artifact_rules: Sequence[IgnoreArtifactRule] = (),
         small_area_below: int = 0,
     ) -> ImageSession:
         """Load an image and its saved work.
 
         Saved work is reset (with ``reset_reason`` set) when its file is corrupt
-        or when the image changed since it was saved.
+        or when the image changed since it was saved. When the ignored-artifact region
+        changed since then, labels inside the new region are cleared with an
+        ``ignore_artifact_update`` op (and a complete image is in progress again).
 
         Args:
             dataset: The dataset.
             metadata: The dataset's metadata.
             classes: The class set.
             stem: The image to open.
-            strip_px: Height of the ignore strip.
+            ignore_artifact_rules: The ignore-artifact rules.
             small_area_below: Size limit of small areas (0 = none).
 
         Returns:
@@ -103,19 +107,23 @@ class ImageSession:
         Raises:
             KeyError: If ``stem`` is not in the dataset.
             OSError: If the image cannot be read.
+            IgnoreArtifactRuleError: If an ignore-artifact rule does not fit the image.
         """
         rgb = load_rgb(dataset.image_path(stem))
         phash = image_phash(rgb)
         record = metadata.image(stem) or {}
+        ignore_artifact = build_ignore_artifact_mask(
+            ignore_artifact_rules, *rgb.shape[:2]
+        )
         layers, history, reason = _load_saved_work(
-            dataset, classes, stem, record, rgb.shape[:2], phash, strip_px
+            dataset, classes, stem, record, ignore_artifact, phash
         )
         if reason:
             status, incomplete = "in_progress", set()
         else:
             status = record.get("status", "new")
             incomplete = set(record.get("incomplete_labels", [])) & set(classes.names)
-        return cls(
+        session = cls(
             dataset,
             metadata,
             classes,
@@ -130,6 +138,10 @@ class ImageSession:
             dirty=bool(reason),
             reset_reason=reason,
         )
+        saved_digest = record.get("ignore_artifact_digest")
+        if not reason and saved_digest and saved_digest != mask_digest(ignore_artifact):
+            session._update_ignore_artifact()
+        return session
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -175,6 +187,7 @@ class ImageSession:
             "width": width,
             "height": height,
             "image_phash": self.phash,
+            "ignore_artifact_digest": mask_digest(self.layers.ignore_artifact),
             "status": self.status,
             "updated": now_iso(),
             "incomplete_labels": sorted(
@@ -227,6 +240,41 @@ class ImageSession:
         edit = partial(self.layers.assign, area, class_id)
         return self._commit(op_type, name, bbox(area), edit)
 
+    def apply_prompt(
+        self,
+        area: np.ndarray,
+        class_id: int,
+        action: str,
+        op_type: str,
+        **fields,
+    ) -> Op:
+        """Add a prompt result to a class, or remove it from the class, as one op.
+
+        Add gives the pixels to the class only (see ``assign``), so it never
+        causes a conflict; Remove takes them from that class only.
+
+        Args:
+            area: H x W bool mask.
+            class_id: The edited class.
+            action: ``add`` or ``remove``.
+            op_type: ``track``, ``text`` or ``exemplar``.
+            **fields: The prompt fields of the op (see ``ops.py``).
+
+        Returns:
+            The op.
+
+        Raises:
+            ValueError: For an unknown action.
+        """
+        if action == "add":
+            edit = partial(self.layers.assign, area, class_id)
+        elif action == "remove":
+            edit = partial(self.layers.remove, class_id, area)
+        else:
+            raise ValueError(f"Unknown prompt action {action!r}")
+        name = self.classes.by_id(class_id).name
+        return self._commit(op_type, name, bbox(area), edit, action=action, **fields)
+
     def discard(self, area: np.ndarray, class_id: int | None = None) -> Op:
         """Clear an area from one class, or from every class (a ``discard`` op).
 
@@ -258,7 +306,13 @@ class ImageSession:
         self._touch()
 
     def undo(self) -> Op | None:
-        """Undo the newest op; returns it, or None if there is none."""
+        """Undo the newest op; returns it, or None if there is none.
+
+        Undo stops at an ``ignore_artifact_update`` op: going past it would put labels
+        back into the ignored-artifact region.
+        """
+        if self.ops and self.ops[-1].type == IGNORE_ARTIFACT_UPDATE:
+            return None
         return self._step(self.history.undo)
 
     def redo(self) -> Op | None:
@@ -276,7 +330,7 @@ class ImageSession:
         self,
         op_type: str,
         label: str | None,
-        box: tuple[int, int, int, int] | None,
+        extent: tuple[int, int, int, int] | None,
         edit: Callable[[], None],
         **fields,
     ) -> Op:
@@ -285,7 +339,7 @@ class ImageSession:
         Args:
             op_type: The op type.
             label: Class name, ``ALL_LABELS`` or None.
-            box: ``(x1, y1, x2, y2)`` containing every pixel ``edit`` changes;
+            extent: ``(x1, y1, x2, y2)`` containing every pixel ``edit`` changes;
                 None if it changes nothing.
             edit: Function that changes the layers.
             **fields: Type-specific op fields.
@@ -296,12 +350,26 @@ class ImageSession:
         op = Op(self.history.next_seq, op_type, label, fields)
         diff = (
             MaskDiff()
-            if box is None
-            else MaskDiff.record(self._named_masks(), box, edit)
+            if extent is None
+            else MaskDiff.record(self._named_masks(), extent, edit)
         )
         self.history.push(op, diff)
         self._changed()
         return op
+
+    def _update_ignore_artifact(self) -> None:
+        """The ignored-artifact region changed: clear labels inside it, as one op."""
+        ignore_artifact = self.layers.ignore_artifact
+        masks = self._named_masks().values()
+        if not any((mask & ignore_artifact).any() for mask in masks):
+            self._touch()  # a complete image's PNG is out of date
+            return
+
+        def edit():
+            for mask in self._named_masks().values():
+                mask &= ~ignore_artifact
+
+        self._commit(IGNORE_ARTIFACT_UPDATE, None, self._full_box(), edit)
 
     def _changed(self) -> None:
         """The masks changed: drop cached areas and mark the session edited."""
@@ -477,9 +545,8 @@ def _load_saved_work(
     classes: ClassSet,
     stem: str,
     record: dict,
-    shape: tuple[int, int],
+    ignore_artifact: np.ndarray,
     phash: str,
-    strip_px: int,
 ) -> tuple[LabelLayers, History, str]:
     """Load the layers and history of an image, or empty ones with a reason.
 
@@ -487,7 +554,8 @@ def _load_saved_work(
         ``(layers, history, reason)``; ``reason`` is empty when the saved work
         (if any) was restored.
     """
-    empty = LabelLayers(shape[0], shape[1], classes.ids, strip_px), History()
+    shape = ignore_artifact.shape
+    empty = LabelLayers(shape[0], shape[1], classes.ids, ignore_artifact), History()
     try:
         state = load_image_state(dataset.state_path(stem))
     except Exception as exc:  # a corrupt npz: start over, but say so
@@ -501,7 +569,7 @@ def _load_saved_work(
         reason = f"{stem} changed on disk since it was annotated: its work was reset."
         return *empty, reason
     ids = {c.name: c.id for c in classes}
-    layers = LabelLayers.from_named(current, ids, strip_px, shape)
+    layers = LabelLayers.from_named(current, ids, ignore_artifact)
     return layers, History(entries), ""
 
 

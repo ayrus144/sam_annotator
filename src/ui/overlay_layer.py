@@ -1,7 +1,7 @@
 """Label overlay: one Indexed8 QImage whose colour table holds colours and alphas.
 
 Index map: 0 transparent | 1..251 class ids | 252/253 conflict hatch |
-255 ignore strip. Outlines are vector paths (``outline_path``), drawn by the
+255 ignored-artifact strip. Outlines are vector paths (``outline_path``), drawn by the
 scene with a pen of constant screen width.
 """
 
@@ -54,7 +54,7 @@ class OverlayRenderer:
             _hatch(indices, layers.conflict_mask())
         else:
             indices[layers.mask(selected)] = selected
-        return _indexed_qimage(indices, self.color_table(selected))
+        return indexed_qimage(indices, self.color_table(selected))
 
     def color_table(self, selected: int | None) -> list[int]:
         """The 256-entry ARGB colour table.
@@ -120,8 +120,16 @@ def _rgba(rgb: tuple[int, int, int], alpha: int) -> int:
     return QColor(*rgb, alpha).rgba()
 
 
-def _indexed_qimage(indices: np.ndarray, table: list[int]) -> QImage:
-    """Indexed8 QImage owning a copy of ``indices``."""
+def indexed_qimage(indices: np.ndarray, table: list[int]) -> QImage:
+    """Indexed8 QImage owning a copy of ``indices``.
+
+    Args:
+        indices: H x W uint8 colour-table indices.
+        table: ARGB colour per index.
+
+    Returns:
+        The image.
+    """
     indices = np.ascontiguousarray(indices)
     height, width = indices.shape
     image = QImage(

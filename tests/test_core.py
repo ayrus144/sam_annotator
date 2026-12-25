@@ -24,6 +24,12 @@ from src.core.cleanup import (
 )
 from src.core.dataset import Dataset, image_phash, image_size, load_rgb
 from src.core.history import History, MaskDiff
+from src.core.ignore_artifact import (
+    EdgeBand,
+    IgnoreArtifactRuleError,
+    build_ignore_artifact_mask,
+    parse_rules,
+)
 from src.core.io import (
     Metadata,
     ensure_classes_copy,
@@ -53,7 +59,12 @@ def test_classes_palette_and_shortcuts():
 def test_config_loads_and_falls_back():
     cfg = load_config(CLASSES)
     assert set(cfg.classes) == set(CLASSES.names)
-    assert cfg.strip_px == 135
+    assert [r.to_json() for r in cfg.ignore_artifact_rules] == [
+        {"rule": "edge_band", "side": "bottom", "px": 135}
+    ]
+    assert (
+        parse_config({}, CLASSES).ignore_artifact_rules == []
+    )  # default: nothing ignored
     assert cfg.small_area_below == 200
     assert parse_config({}, CLASSES).small_area_below == 200  # default
     raw = {"classes": {"pole": {"prompts": ["post"], "det_threshold": 0.3}}}
@@ -71,7 +82,12 @@ def test_config_loads_and_falls_back():
         {"classes": {"unknown_class": {}}},
         {"classes": {"pole": {"prompts": []}}},
         {"defaults": {"det_threshold": 1.5}},
-        {"ignore": {"bottom_strip_px": 1.5}},
+        {"ignore_artifact": {"bottom_strip_px": 135}},  # the old form
+        {"ignore_artifact": [{"rule": "edge_band", "side": "bottom", "px": 1.5}]},
+        {"ignore_artifact": [{"rule": "edge_band", "side": "middle", "px": 5}]},
+        {"ignore_artifact": [{"rule": "edge_band", "side": "top", "px": 5, "x": 1}]},
+        {"ignore_artifact": [{"rule": "mask_image", "path": "missing.png"}]},
+        {"ignore_artifact": [{"rule": "blur"}]},
         {"cleanup": {"small_area_below": -1}},
         {"conflicts": {}},
         {"bogus": {}},
@@ -104,10 +120,10 @@ def test_dataset_extensions_case_insensitive(tmp_path):
 
 
 # ---------------------------------------------------------------------- layers
-def test_layers_strip_conflicts_compose():
-    layers = LabelLayers(20, 30, [1, 2], strip_px=5)
+def test_layers_ignore_conflicts_compose():
+    layers = LabelLayers(20, 30, [1, 2], _bottom(20, 30, 5))
     m = np.zeros((20, 30), bool)
-    m[10:20, 0:10] = True  # reaches into the strip
+    m[10:20, 0:10] = True  # reaches into the ignored-artifact band
     layers.add(1, m)
     assert layers.area(1) == 50 and not layers.mask(1)[15:].any()  # rows 10..14
     m2 = np.zeros_like(m)
@@ -126,8 +142,12 @@ def test_layers_strip_conflicts_compose():
 
 
 # ---------------------------------------------------------------------- small areas
+def _bottom(h, w, px):
+    return EdgeBand("bottom", px).mask(h, w)
+
+
 def _layers(h=60, w=80, strip=10):
-    return LabelLayers(h, w, [1, 2, 3], strip_px=strip)
+    return LabelLayers(h, w, [1, 2, 3], _bottom(h, w, strip))
 
 
 def _box(y1, y2, x1, x2, shape=(60, 80)):
@@ -187,7 +207,7 @@ def test_enclosed_holes():
     layers.add(1, _box(14, 16, 14, 16))  # ... around an island
     layers.remove(1, _box(20, 22, 20, 22))  # touches that hole diagonally only
     layers.remove(1, _box(30, 35, 0, 5))  # open at the image edge
-    layers.remove(1, _box(45, 50, 30, 35))  # open at the ignore strip
+    layers.remove(1, _box(45, 50, 30, 35))  # open at the ignored-artifact strip
     layers.add(2, _box(12, 13, 12, 13))  # other classes do not matter
     assert [hole.area for hole in enclosed_holes(layers, 1)] == [96, 4]
     assert enclosed_holes(layers, 3) == []
@@ -275,7 +295,9 @@ def dataset(tmp_path):
 
 def _session(dataset, stem="000003_exif"):
     md = Metadata.load(dataset.metadata_path)
-    return ImageSession.open(dataset, md, CLASSES, stem, 135, small_area_below=200)
+    return ImageSession.open(
+        dataset, md, CLASSES, stem, [EdgeBand("bottom", 135)], small_area_below=200
+    )
 
 
 def _masks(session):
@@ -423,3 +445,180 @@ def test_image_state_survives_kill_mid_write(tmp_path):
         os.kill(proc.pid, signal.SIGKILL)
         proc.join()
         load_image_state(p)  # always a complete file
+
+
+# ----------------------------------------------------------- ignore-artifact rules
+def test_edge_bands_and_union():
+    expected = {
+        "top": np.s_[:2, :],
+        "bottom": np.s_[-2:, :],
+        "left": np.s_[:, :2],
+        "right": np.s_[:, -2:],
+    }
+    for side, band in expected.items():
+        reference = np.zeros((6, 8), bool)
+        reference[band] = True
+        assert np.array_equal(EdgeBand(side, 2).mask(6, 8), reference)
+    assert not EdgeBand("top", 0).mask(6, 8).any()
+    assert EdgeBand("left", 99).mask(6, 8).all()  # wider than the image
+    rules = [EdgeBand("top", 1), EdgeBand("right", 1)]
+    union = build_ignore_artifact_mask(rules, 6, 8)
+    assert union.sum() == 8 + 6 - 1
+    assert not build_ignore_artifact_mask([], 6, 8).any()
+
+
+def test_mask_image_rule(tmp_path):
+    logo = np.zeros((6, 8), np.uint8)
+    logo[:2, -3:] = 200  # a corner logo
+    Image.fromarray(logo).save(tmp_path / "logo.png")
+    (rule,) = parse_rules([{"rule": "mask_image", "path": "logo.png"}], tmp_path)
+    assert rule.to_json() == {"rule": "mask_image", "path": "logo.png"}
+    assert np.array_equal(build_ignore_artifact_mask([rule], 6, 8), logo > 0)
+    with pytest.raises(
+        IgnoreArtifactRuleError, match="8 x 6 px, but the image is 9 x 6"
+    ):
+        build_ignore_artifact_mask([rule], 6, 9)
+    raw = {"ignore_artifact": [{"rule": "mask_image", "path": "logo.png"}]}
+    assert (
+        parse_config(raw, CLASSES, tmp_path).ignore_artifact_rules[0].path == "logo.png"
+    )
+
+
+def test_interior_ignore_region_is_never_enclosed():
+    ignore_artifact = np.zeros((60, 80), bool)
+    ignore_artifact[20:30, 20:30] = True  # e.g. a logo inside the picture
+    layers = LabelLayers(60, 80, [1, 2, 3], ignore_artifact)
+    layers.add(1, _box(0, 60, 0, 80))
+    assert not layers.mask(1)[ignore_artifact].any()
+    layers.remove(1, _box(30, 33, 20, 23))  # a hole next to the ignored artifact
+    layers.remove(1, _box(45, 50, 45, 50))  # an enclosed hole
+    assert [hole.area for hole in enclosed_holes(layers, 1)] == [25]
+    small = {a.area: a for a in small_areas(layers, 50) if a.kind == HOLE}
+    assert small[9].target_id == 1 and small[9].auto  # one class on an open ring
+    assert (layers.compose()[ignore_artifact] == 255).all()
+
+
+def test_no_rules_give_no_ignore_value(dataset):
+    md = Metadata.load(dataset.metadata_path)
+    s = ImageSession.open(dataset, md, CLASSES, "000001", [], small_area_below=0)
+    s.auto_label({"road": np.ones(s.shape, bool)})
+    label = np.array(Image.open(s.complete()))
+    assert set(np.unique(label)) == {CLASSES.by_name("road").id}
+
+
+def test_changed_ignore_rules_clear_labels_once(dataset):
+    s = _session(dataset)
+    road = CLASSES.by_name("road").id
+    s.auto_label({"road": np.ones(s.shape, bool)})
+    s.complete()
+    md = Metadata.load(dataset.metadata_path)
+    wider = [EdgeBand("bottom", 135), EdgeBand("left", 50)]
+    s = ImageSession.open(dataset, md, CLASSES, "000003_exif", wider, 200)
+    assert s.ops[-1].type == "ignore_artifact_update" and s.status == "in_progress"
+    assert not s.layers.mask(road)[:, :50].any() and s.layers.mask(road)[0, 50]
+    assert s.undo() is None and s.ops[-1].type == "ignore_artifact_update"  # a barrier
+    s.save()
+    s = ImageSession.open(dataset, md, CLASSES, "000003_exif", wider, 200)
+    assert s.ops[-1].type == "ignore_artifact_update" and len(s.ops) == 2  # no new op
+    s.complete()
+    narrower = [EdgeBand("bottom", 135)]  # nothing to clear: only the status
+    s = ImageSession.open(dataset, md, CLASSES, "000003_exif", narrower, 200)
+    assert len(s.ops) == 2 and s.status == "in_progress"
+
+
+# ------------------------------------------------------------------ prompts
+def test_point_click_cycle_at_any_zoom():
+    from src.core.prompts import NEGATIVE, POSITIVE, Prompts
+
+    for zoom in (0.25, 1.0, 8.0, 40.0):
+        radius = 10 / zoom  # 10 screen px
+        prompts = Prompts()
+        prompts.click(100.0, 100.0, radius)
+        prompts.click(100 + 0.9 * radius, 100.0, radius)  # inside the ring
+        assert prompts.points == [(100.0, 100.0, NEGATIVE)]
+        prompts.click(100 + 1.1 * radius, 100.0, radius)  # outside: a new point
+        assert len(prompts.points) == 2 and prompts.points[1][2] == POSITIVE
+        assert prompts.is_ready()
+        prompts.click(100.0, 100.0, radius)  # negative -> removed
+        assert len(prompts.points) == 1
+    negative_only = Prompts([(1.0, 1.0, NEGATIVE)])
+    assert not negative_only.is_ready()
+    negative_only.box = (0, 0, 5, 5)
+    assert negative_only.is_ready() and negative_only.box_contains(5, 2)
+    assert negative_only.request() == {"points": [[1.0, 1.0, 0]], "box": [0, 0, 5, 5]}
+
+
+def test_previews_variants_and_op_fields():
+    from src.core.prompts import EXEMPLAR, TRACK, detect_preview, track_preview
+
+    ignore_artifact = np.zeros((40, 60), bool)
+    ignore_artifact[30:] = True
+    masks = np.zeros((3, 40, 60), bool)
+    masks[0, 5:10, 5:10] = True
+    masks[1, 5:10, 5:10] = masks[1, 20:35, 40:50] = True  # two pieces, one area
+    prompt = {"points": [[7, 7, 1]], "box": None}
+    preview = track_preview(masks, np.array([0.5, 0.9, 0.1]), ignore_artifact, prompt)
+    assert preview.index == 1 and len(preview.areas) == 1
+    assert preview.areas[0].area == 25 + 10 * 10  # the ignored rows removed
+    assert preview.variants[2] == [] and preview.describe().startswith("Candidate 2")
+    preview.cycle(+1)
+    preview.cycle(+1)
+    assert preview.index == 0
+    assert preview.op_fields() == {**prompt, "candidate": 0}
+    assert preview.op_type == TRACK
+
+    instances = np.zeros((2, 40, 60), bool)
+    semantic = np.zeros((40, 60), np.float32)
+    semantic[0:4, 0:60] = 0.9
+    box = {"box": [0, 0, 10, 10]}
+    preview = detect_preview(EXEMPLAR, instances, semantic, 0.5, ignore_artifact, box)
+    assert preview.index == 1 and len(preview.areas) == 1  # Objects is empty
+    instances[0, 5:8, 5:8] = instances[1, 12:15, 20:23] = True
+    preview = detect_preview(EXEMPLAR, instances, semantic, 0.5, ignore_artifact, box)
+    assert preview.index == 0 and preview.describe() == (
+        "Objects: 2 objects\nUp/Down: Region"
+    )
+    preview.drop(preview.areas[:1])
+    assert len(preview.areas) == 1 and len(preview.variants[1]) == 1
+    assert preview.op_fields() == {**box, "variant": "objects"}
+
+
+def test_prompt_ops_undo_and_save(dataset):
+    s = _session(dataset)
+    road, sky = CLASSES.by_name("road").id, CLASSES.by_name("sky").id
+    s.auto_label({"sky": _box(0, 300, 0, 400, s.shape)})
+    area = _box(200, 400, 100, 300, s.shape)
+    fields = {"points": [[150.0, 250.0, 1]], "box": None, "candidate": 1}
+    s.apply_prompt(area, road, "add", "track", **fields)
+    assert s.layers.mask(road)[area].all() and not s.layers.mask(sky)[250, 150]
+    assert not s.conflicts  # taken from sky quietly
+    s.apply_prompt(
+        _box(200, 250, 100, 300, s.shape),
+        road,
+        "remove",
+        "text",
+        prompt="road",
+        variant="region",
+    )
+    assert not s.layers.mask(road)[220, 150] and not s.layers.mask(sky)[220, 150]
+    record = s.ops[-2].to_json()
+    assert record == {
+        "seq": 2,
+        "type": "track",
+        "label": "road",
+        "action": "add",
+        **fields,
+    }
+    before = _masks(s)
+    s.save()
+    md = Metadata.load(dataset.metadata_path)
+    s2 = ImageSession.open(dataset, md, CLASSES, s.stem, [EdgeBand("bottom", 135)])
+    assert _equal(_masks(s2), before) and [o.type for o in s2.ops][-2:] == [
+        "track",
+        "text",
+    ]
+    s2.undo()
+    s2.undo()
+    assert s2.layers.mask(sky)[250, 150] and s2.layers.is_empty(road)
+    with pytest.raises(ValueError):
+        s2.apply_prompt(area, road, "paint", "track")

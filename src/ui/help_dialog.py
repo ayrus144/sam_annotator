@@ -38,10 +38,29 @@ GESTURES = (
     ("Overview", "Right-click a label piece", "Change its class, or discard it"),
     ("Overview", "Right-drag a box", "Select the conflicts or suggestions inside it"),
     ("Overview", "Esc", "Clear the selection"),
+    ("Edit", "Point / Box / Text buttons", "Choose the prompt tool"),
+    (
+        "Edit",
+        "Point tool: left click",
+        "Add a point (green); click it again: negative (red); again: removed",
+    ),
+    ("Edit", "Box tool: right-drag", "Draw a box around one object"),
+    ("Edit", "Text tool: type, then Run or Enter", "Find every match of the text"),
+    (
+        "Edit",
+        "Right-click inside the box",
+        "Find similar objects (exemplar), or remove the box",
+    ),
+    ("Edit", "Up / Down", "Next / previous candidate; Objects / Region"),
+    (
+        "Edit",
+        "Right-click a preview",
+        "Accept (add it to the class), reject it, or remove it from the class",
+    ),
     ("Edit", "Right-click a piece of the class", "Change its class, or discard it"),
     (
         "Edit",
-        "Right-drag a box",
+        "Point or Text tool: right-drag a box",
         "Select the previews inside it, or without previews the pieces of the class",
     ),
     ("Edit", "Fill holes", "Preview the holes of the class, to accept or reject"),
@@ -55,7 +74,7 @@ GESTURES = (
     (
         "Edit",
         "Esc",
-        "Clear the selection, then the previews, then back to the overview",
+        "Clear the selection, then the previews and prompts, then back to the overview",
     ),
 )
 

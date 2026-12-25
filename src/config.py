@@ -13,9 +13,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .classes import ClassSet
+from .core.ignore_artifact import (
+    IgnoreArtifactRule,
+    IgnoreArtifactRuleError,
+    parse_rules,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_SECTIONS = {"model", "ignore", "defaults", "cleanup", "classes"}
+CONFIG_FOLDER = "assets/configs"
+CONFIG_SECTIONS = {"model", "ignore_artifact", "defaults", "cleanup", "classes"}
 # Files the SAM3 weights folder must hold (the HF ``facebook/sam3`` folder).
 MODEL_FILES = (
     "config.json",
@@ -53,7 +59,8 @@ class AppConfig:
     Attributes:
         model_dir: Folder holding the SAM3 weights.
         min_vram_gb: GPUs with less memory fall back to the CPU.
-        strip_px: Height of the ignored bottom strip.
+        ignore_artifact_rules: The ignore-artifact rules (see
+            ``core/ignore_artifact.py``); empty = none.
         det_threshold: Default detection score threshold.
         mask_threshold: Default mask probability threshold.
         small_area_below: Specks, conflict slivers and holes smaller than this
@@ -63,7 +70,7 @@ class AppConfig:
 
     model_dir: Path
     min_vram_gb: float
-    strip_px: int
+    ignore_artifact_rules: list[IgnoreArtifactRule]
     det_threshold: float
     mask_threshold: float
     small_area_below: int
@@ -83,20 +90,22 @@ def load_config(classes: ClassSet, path: Path | None = None) -> AppConfig:
     Raises:
         ConfigError: If the file cannot be read or is invalid.
     """
-    path = path or resource_path("assets/configs/annotator.json")
+    path = Path(path or resource_path(f"{CONFIG_FOLDER}/annotator.json"))
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ConfigError(f"Cannot read {path}: {exc}") from exc
-    return parse_config(raw, classes)
+    return parse_config(raw, classes, path.parent)
 
 
-def parse_config(raw: dict, classes: ClassSet) -> AppConfig:
+def parse_config(raw: dict, classes: ClassSet, folder: Path | None = None) -> AppConfig:
     """Validate a parsed config object.
 
     Args:
         raw: The JSON object.
         classes: The class set the config must match.
+        folder: Folder that ``mask_image`` paths are relative to; defaults to
+            the bundled ``assets/configs``.
 
     Returns:
         The validated settings. Classes missing from the config get their name
@@ -109,10 +118,18 @@ def parse_config(raw: dict, classes: ClassSet) -> AppConfig:
         raise ConfigError("annotator.json must contain an object")
     if unknown := set(raw) - CONFIG_SECTIONS:
         raise ConfigError(f"Unknown config sections: {sorted(unknown)}")
-    sections = {name: raw.get(name, {}) for name in CONFIG_SECTIONS}
+    sections = {
+        name: raw.get(name, {}) for name in CONFIG_SECTIONS - {"ignore_artifact"}
+    }
     if not all(isinstance(section, dict) for section in sections.values()):
-        raise ConfigError("Config sections must be objects")
-    model, ignore, cleanup = sections["model"], sections["ignore"], sections["cleanup"]
+        raise ConfigError("Config sections other than ignore_artifact must be objects")
+    model, cleanup = sections["model"], sections["cleanup"]
+    try:
+        ignore_artifact_rules = parse_rules(
+            raw.get("ignore_artifact", []), folder or resource_path(CONFIG_FOLDER)
+        )
+    except IgnoreArtifactRuleError as exc:
+        raise ConfigError(f"ignore_artifact: {exc}") from exc
 
     model_dir = Path(model.get("dir", "assets/sam3"))
     if not model_dir.is_absolute():
@@ -123,7 +140,7 @@ def parse_config(raw: dict, classes: ClassSet) -> AppConfig:
     return AppConfig(
         model_dir=model_dir,
         min_vram_gb=_number(model, "min_vram_gb", 6, low=0, where="model."),
-        strip_px=_count(ignore, "bottom_strip_px", 135, "ignore."),
+        ignore_artifact_rules=ignore_artifact_rules,
         det_threshold=det_threshold,
         mask_threshold=mask_threshold,
         small_area_below=_count(cleanup, "small_area_below", 200, "cleanup."),

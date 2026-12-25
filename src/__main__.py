@@ -194,7 +194,7 @@ def start_model(window, cfg: AppConfig) -> None:
             model_dir,
             cfg.min_vram_gb,
             force_device=os.environ.get("SAMAT_DEVICE") or None,
-            ignore_bottom_px=cfg.strip_px,
+            ignore_artifact_rules=cfg.ignore_artifact_rules,
         )
 
     window.attach_worker(ModelWorker(make_engine))

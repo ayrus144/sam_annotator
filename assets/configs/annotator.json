@@ -1,7 +1,7 @@
 {
   "model": {"dir": "assets/sam3", "min_vram_gb": 6},
-  "ignore": {"bottom_strip_px": 135},
   "defaults": {"det_threshold": 0.4, "mask_threshold": 0.5},
+  "ignore_artifact": [{"rule": "edge_band", "side": "bottom", "px": 135}],
   "cleanup": {"small_area_below": 200},
   "classes": {
     "road": {"prompts": ["road", "forest path"]},

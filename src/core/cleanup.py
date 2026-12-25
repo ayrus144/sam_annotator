@@ -6,14 +6,14 @@ An area is *small* below ``max_area`` pixels. There are three kinds, all
 * ``speck``: a piece of one class outside any conflict, not joined to more of
   its class through a conflict (the fringe of a large conflict is no speck).
 * ``sliver``: a conflict area (pixels in two or more classes).
-* ``hole``: unlabelled pixels (outside the ignore strip).
+* ``hole``: unlabelled pixels (outside the ignored-artifact region).
 
 The 1-pixel ring around an area (``Ring``) decides its target, through one rule
 function per kind (``RULES``), so each kind can be changed on its own:
 
 1. The ring touches no class: the speck or sliver is cleared; the hole stays.
 2. The ring touches exactly one class (other than a speck's own), whether or
-   not it also touches unlabelled pixels, the image edge or the ignore strip:
+   not it also touches unlabelled pixels, the image edge or the ignored-artifact region:
    the area goes to that class.
 3. Otherwise the area should go to the class with the largest piece touching it
    (for a sliver: among its overlapping classes; on a tie, the lower id).
@@ -90,7 +90,8 @@ class Ring:
     Attributes:
         classes: Classes on the ring, in id order (a speck's own class left out).
         is_open: True if the ring also touches unlabelled pixels, the image edge
-            or the ignore strip (the area is not enclosed by its ring classes).
+            or the ignored-artifact region (the area is not enclosed by its ring
+            classes).
     """
 
     classes: tuple[int, ...]
@@ -160,7 +161,7 @@ def enclosed_holes(layers: LabelLayers, class_id: int) -> list[Area]:
     """Find the holes of a class: areas completely surrounded by its pixels.
 
     A hole can have any size and can hold labels of other classes. Areas that
-    reach the image edge or the ignore strip are not enclosed.
+    reach the image edge or the ignored-artifact region are not enclosed.
 
     Args:
         layers: The label layers.
@@ -170,16 +171,17 @@ def enclosed_holes(layers: LabelLayers, class_id: int) -> list[Area]:
         The holes, sorted top-to-bottom, then left-to-right.
     """
     height, width = layers.shape
-    bottom = height - layers.strip_px
-    # Pieces are 8-connected, so what they enclose is 4-connected.
-    outside = connected_areas(~layers.mask(class_id)[: max(0, bottom)], connectivity=4)
+    # Pieces are 8-connected, so what they enclose is 4-connected. The class
+    # never covers the ignored-artifact region, so areas reaching it include some of it.
+    outside = connected_areas(~layers.mask(class_id), connectivity=4)
     return [
         area
         for area in outside
         if area.x0 > 0
         and area.y0 > 0
         and area.x0 + area.crop.shape[1] < width
-        and area.y0 + area.crop.shape[0] < bottom
+        and area.y0 + area.crop.shape[0] < height
+        and not _window_of(layers.ignore_artifact, area)[area.crop].any()
     ]
 
 
@@ -200,7 +202,7 @@ def small_areas(layers: LabelLayers, max_area: int) -> list[SmallArea]:
     conflicts = layers.conflict_mask()
     regions = [(SLIVER, None, conflicts)]
     regions += [(SPECK, cid, mask & ~conflicts) for cid, mask in layers.masks.items()]
-    regions.append((HOLE, None, (finder.coverage == 0) & ~layers.strip))
+    regions.append((HOLE, None, (finder.coverage == 0) & ~layers.ignore_artifact))
     areas = [
         area
         for kind, class_id, region in regions
@@ -266,7 +268,7 @@ class _AreaFinder:
             ),
             is_open=bool(
                 on_edge
-                or layers.strip[window][ring_mask].any()
+                or layers.ignore_artifact[window][ring_mask].any()
                 or (self.coverage[window][ring_mask] == 0).any()
             ),
         )
@@ -286,6 +288,12 @@ class _AreaFinder:
         touching = labels[window][touch]
         touching = touching[touching > 0]
         return int(sizes[touching].max()) if touching.size else 0
+
+
+def _window_of(mask: np.ndarray, area: Area) -> np.ndarray:
+    """The part of a full-image mask under an area's crop."""
+    height, width = area.crop.shape
+    return mask[area.y0 : area.y0 + height, area.x0 : area.x0 + width]
 
 
 def _reading_order(area: Area) -> tuple[int, int]:

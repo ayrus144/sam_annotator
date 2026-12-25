@@ -1,12 +1,13 @@
-"""Right-click menu: one builder for label pieces, conflict areas and suggestions.
+"""Right-click menu: one builder for pieces, conflict areas, suggestions, previews.
 
 Every action carries its meaning in ``data()``: ``("assign", class_id)``,
-``("discard",)``, ``("accept",)`` or ``("reject",)``.
+``("discard",)``, ``("accept",)``, ``("reject",)``, or the data of an extra
+entry (e.g. ``("remove",)``, ``("exemplar",)``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from PyQt5.QtWidgets import QMenu, QWidget
 
@@ -23,12 +24,14 @@ def area_menu(
     choices: Iterable[ClassDef] = (),
     accept_text: str = "",
     can_discard: bool = True,
+    can_change: bool = True,
+    extras: Sequence[tuple[str, tuple]] = (),
 ) -> QMenu:
     """Menu for one area, with the same entries and wording in every mode.
 
-    Layout: the header; Accept / Reject (suggestions only); quick class choices
-    (e.g. the classes of a conflict area); the "Change class" submenu with every
-    class; Discard.
+    Layout: the header; Accept / Reject (suggestions and previews); quick class
+    choices (e.g. the classes of a conflict area); the "Change class" submenu
+    with every class; Discard; the extra entries.
 
     Args:
         parent: Parent widget.
@@ -37,6 +40,8 @@ def area_menu(
         choices: Classes offered directly.
         accept_text: Label of the Accept entry; empty for no Accept / Reject.
         can_discard: Whether to offer Discard.
+        can_change: Whether to offer the "Change class" submenu.
+        extras: ``(text, data)`` entries added at the end, e.g. prompt actions.
 
     Returns:
         The menu.
@@ -53,10 +58,14 @@ def area_menu(
         menu.addAction(swatch(c.color), c.name).setData(("assign", c.id))
     if choices:
         menu.addSeparator()
-    submenu = menu.addMenu(CHANGE_CLASS)
-    for c in classes:
-        key = f"[{c.shortcut}]  " if c.shortcut else ""
-        submenu.addAction(swatch(c.color), f"{key}{c.name}").setData(("assign", c.id))
+    if can_change:
+        submenu = menu.addMenu(CHANGE_CLASS)
+        for c in classes:
+            key = f"[{c.shortcut}]  " if c.shortcut else ""
+            action = submenu.addAction(swatch(c.color), f"{key}{c.name}")
+            action.setData(("assign", c.id))
     if can_discard:
         menu.addAction("Discard").setData(("discard",))
+    for text, data in extras:
+        menu.addAction(text).setData(data)
     return menu

@@ -20,8 +20,11 @@ Outputs match the HF transformers pipeline (the reference); only the shared
 
 Coordinates in and out are original-image pixels, ``(x, y)``, and boxes are
 ``[x1, y1, x2, y2]``; conversion to the processors' formats happens only here.
-The models never see the ignored bottom rows: they are cropped before encoding, and
-every returned mask gets them back as empty rows, so it has the original image size.
+The models see only the bounding box of the pixels outside the ignored-artifact
+region (see ``core/ignore_artifact.py``): the image is cropped to it before
+encoding, prompts are shifted into it, and every returned mask is padded back to
+the original image size (empty outside the box). Ignored-artifact pixels inside
+the box are removed by the caller.
 """
 
 from __future__ import annotations
@@ -47,6 +50,8 @@ from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.sam3.modeling_sam3 import Sam3VisionEncoderOutput
 
 from ..config import model_dir_problem
+from ..core.ignore_artifact import IgnoreArtifactRule, build_ignore_artifact_mask
+from ..core.masks import bbox
 
 MODEL_ID = "facebook/sam3"
 # Sam3Processor's text prompt for box-only queries (same as the HF transformers SAM3).
@@ -132,14 +137,41 @@ class _Embedding:
     """Cached image features for both models.
 
     Attributes:
-        size: ``(height, width)`` of the encoded image, without the ignored rows.
+        size: ``(height, width)`` of the encoded crop.
         detector: Detector features.
         tracker: Tracker features.
+        crop: ``(x1, y1, x2, y2)`` of the crop in the full image.
+        full_size: ``(height, width)`` of the full image.
     """
 
     size: tuple[int, int]
     detector: Sam3VisionEncoderOutput
     tracker: list[torch.Tensor]
+    crop: tuple[int, int, int, int]
+    full_size: tuple[int, int]
+
+    def to_crop(self, x: float, y: float) -> tuple[float, float]:
+        """Image coordinates -> crop coordinates."""
+        return x - self.crop[0], y - self.crop[1]
+
+    def box_to_crop(self, box: Sequence[float]) -> list[float]:
+        """An image box ``[x1, y1, x2, y2]`` in crop coordinates, clipped to it."""
+        height, width = self.size
+        x1, y1 = self.to_crop(box[0], box[1])
+        x2, y2 = self.to_crop(box[2], box[3])
+        return [
+            float(np.clip(x1, 0, width)),
+            float(np.clip(y1, 0, height)),
+            float(np.clip(x2, 0, width)),
+            float(np.clip(y2, 0, height)),
+        ]
+
+    def paste(self, masks: np.ndarray) -> np.ndarray:
+        """Pad ``(..., h, w)`` crop masks or maps to the full image (zeros)."""
+        x1, y1, x2, y2 = self.crop
+        height, width = self.full_size
+        padding = [(0, 0)] * (masks.ndim - 2) + [(y1, height - y2), (x1, width - x2)]
+        return np.pad(masks, padding)
 
     def cpu(self) -> _Embedding:
         """A copy of the features on the CPU."""
@@ -154,6 +186,8 @@ class _Embedding:
                 ),
             ),
             [m.cpu() for m in self.tracker],
+            self.crop,
+            self.full_size,
         )
 
 
@@ -167,8 +201,9 @@ class Sam3Engine:
         min_vram_gb: GPUs with less memory are not used.
         force_device: ``"cpu"`` to never use the GPU.
         max_cached_images: Number of encoded images kept (LRU).
-        ignore_bottom_px: Pixel rows at the bottom of every image that the models
-            do not see; masks are empty there.
+        ignore_artifact_rules: The ignore-artifact rules; the models see only the
+            bounding box of the pixels outside them, and masks are empty outside
+            that box.
     """
 
     def __init__(
@@ -177,13 +212,13 @@ class Sam3Engine:
         min_vram_gb: float = 6,
         force_device: str | None = None,
         max_cached_images: int = 2,
-        ignore_bottom_px: int = 0,
+        ignore_artifact_rules: Sequence[IgnoreArtifactRule] = (),
     ):
         self.model_dir = Path(model_dir)
         self.min_vram_gb = min_vram_gb
         self.force_device = force_device
         self.max_cached_images = max_cached_images
-        self.ignore_bottom_px = ignore_bottom_px
+        self.ignore_artifact_rules = list(ignore_artifact_rules)
         self.info = DeviceInfo("cpu")
         self.detector: Sam3Model | None = None
         self.tracker: Sam3TrackerModel | None = None
@@ -322,7 +357,7 @@ class Sam3Engine:
             rgb: H x W x 3 uint8 image.
 
         Raises:
-            ValueError: If the ignored rows cover the whole image.
+            ValueError: If the ignored-artifact region covers the whole image.
         """
         if key in self._embeddings:
             self._embeddings.move_to_end(key)
@@ -334,10 +369,13 @@ class Sam3Engine:
 
     @torch.inference_mode()
     def _encode(self, rgb: np.ndarray) -> _Embedding:
-        """Crop the ignored rows, run the shared backbone once, then both necks."""
-        rgb = rgb[: max(0, len(rgb) - self.ignore_bottom_px)]
-        if not len(rgb):
-            raise ValueError("The ignored rows cover the whole image")
+        """Crop to the visible box, run the shared backbone once, then both necks."""
+        full_size = rgb.shape[:2]
+        crop = bbox(~build_ignore_artifact_mask(self.ignore_artifact_rules, *full_size))
+        if crop is None:
+            raise ValueError("The ignored-artifact region covers the whole image")
+        x1, y1, x2, y2 = crop
+        rgb = rgb[y1:y2, x1:x2]
         pixel_values = self.detector_processor(images=rgb, return_tensors="pt")[
             "pixel_values"
         ].to(self.device)
@@ -356,7 +394,11 @@ class Sam3Engine:
             fpn_position_encoding=position,
         )
         return _Embedding(
-            rgb.shape[:2], detector_features, self._tracker_embeddings(spatial)
+            rgb.shape[:2],
+            detector_features,
+            self._tracker_embeddings(spatial),
+            crop,
+            full_size,
         )
 
     def _tracker_embeddings(self, spatial: torch.Tensor) -> list[torch.Tensor]:
@@ -389,11 +431,6 @@ class Sam3Engine:
             return self._embeddings[key]
         except KeyError:
             raise KeyError(f"image {key!r} is not encoded") from None
-
-    def _pad_bottom(self, masks: np.ndarray) -> np.ndarray:
-        """Append the ignored rows, empty, to ``(..., H, W)`` masks or maps."""
-        padding = [(0, 0)] * (masks.ndim - 2) + [(0, self.ignore_bottom_px), (0, 0)]
-        return np.pad(masks, padding)
 
     # ------------------------------------------------------------------ detector
     def auto_label(
@@ -429,9 +466,10 @@ class Sam3Engine:
                 for prompt in class_prompt.prompts
             ]
             class_scores.append(torch.stack(prompt_scores).amax(0))
-        masks = compose_scores(torch.stack(class_scores), self._embedding(key).size)
+        embedding = self._embedding(key)
+        masks = compose_scores(torch.stack(class_scores), embedding.size)
         return {
-            class_prompt.name: self._pad_bottom(mask)
+            class_prompt.name: embedding.paste(mask)
             for class_prompt, mask in zip(classes, masks, strict=True)
         }
 
@@ -490,7 +528,7 @@ class Sam3Engine:
         """
         embedding = self._embedding(key)
         height, width = embedding.size
-        box_inputs = {} if box is None else self._box_inputs(box, embedding.size)
+        box_inputs = {} if box is None else self._box_inputs(box, embedding)
         output = self._detector_output(
             embedding, text if text is not None else EXEMPLAR_TEXT, **box_inputs
         )
@@ -509,16 +547,16 @@ class Sam3Engine:
         )
         semantic = semantic[0, 0].sigmoid().cpu().numpy().astype(np.float32)
         return DetectResult(
-            instances=self._pad_bottom(instances), semantic=self._pad_bottom(semantic)
+            instances=embedding.paste(instances), semantic=embedding.paste(semantic)
         )
 
     def _box_inputs(
-        self, box: Sequence[float], size: tuple[int, int]
+        self, box: Sequence[float], embedding: _Embedding
     ) -> dict[str, torch.Tensor]:
-        """Detector inputs for one positive exemplar box."""
+        """Detector inputs for one positive exemplar box (image coordinates)."""
         encoded = self.detector_processor(
-            original_sizes=[list(size)],
-            input_boxes=[[[float(v) for v in box]]],
+            original_sizes=[list(embedding.size)],
+            input_boxes=[[embedding.box_to_crop(box)]],
             input_boxes_labels=[[1]],
             return_tensors="pt",
         )
@@ -566,10 +604,12 @@ class Sam3Engine:
         height, width = embedding.size
         request: dict = {"original_sizes": [[height, width]], "return_tensors": "pt"}
         if points:
-            request["input_points"] = [[[[float(x), float(y)] for x, y, _ in points]]]
+            request["input_points"] = [
+                [[list(embedding.to_crop(float(x), float(y))) for x, y, _ in points]]
+            ]
             request["input_labels"] = [[[int(label) for _, _, label in points]]]
         if box is not None:
-            request["input_boxes"] = [[[float(v) for v in box]]]
+            request["input_boxes"] = [[embedding.box_to_crop(box)]]
         encoded = self.tracker_processor(**request)
         inputs = {
             k: encoded[k].to(self.device) for k in PROMPT_INPUT_KEYS if k in encoded
@@ -581,7 +621,7 @@ class Sam3Engine:
             output.pred_masks.cpu(), encoded["original_sizes"]
         )[0]
         return TrackResult(
-            masks=self._pad_bottom(masks.reshape(-1, height, width).bool().numpy()),
+            masks=embedding.paste(masks.reshape(-1, height, width).bool().numpy()),
             iou=output.iou_scores.reshape(-1).float().cpu().numpy(),
         )
 

@@ -14,6 +14,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from src.core.dataset import load_rgb  # noqa: E402
+from src.core.ignore_artifact import EdgeBand  # noqa: E402
 from src.model.sam3_engine import (  # noqa: E402
     MIN_REPORTED_VRAM_FRACTION,
     ClassPrompt,
@@ -150,19 +151,31 @@ def test_engine_matches_stock_transformers(engine):
 
 
 @needs_weights
-def test_ignored_rows_are_cropped_and_padded_back(engine, monkeypatch):
+@pytest.mark.parametrize(
+    ("rules", "crop"),
+    [
+        ([EdgeBand("bottom", 135)], (0, 0, 1920, 945)),
+        ([EdgeBand("top", 100), EdgeBand("left", 200)], (200, 100, 1920, 1080)),
+    ],
+)
+def test_ignore_region_is_cropped_and_padded_back(engine, monkeypatch, rules, crop):
     rgb = load_rgb(REPO / "example_dataset/images/000003_exif.jpg")
     height, width = rgb.shape[:2]
+    x1, y1, x2, y2 = crop
     classes = [
         ClassPrompt("road", ["road", "forest path"]),
         ClassPrompt("sky", ["sky"]),
     ]
 
-    def outputs(key):
+    def outputs(key, dx, dy):
         auto = engine.auto_label(key, classes)
         found = engine.detect(key, text="road")
-        exemplar = engine.detect(key, box=[700, 0, 1000, 300])
-        track = engine.track(key, points=[(960, 800, 1)])
+        exemplar = engine.detect(key, box=[700 - dx, 120 - dy, 1000 - dx, 400 - dy])
+        track = engine.track(
+            key,
+            points=[(960 - dx, 800 - dy, 1)],
+            box=[800 - dx, 600 - dy, 1200 - dx, 900 - dy],
+        )
         return [np.stack(list(auto.values()))] + [
             found.instances,
             found.semantic,
@@ -170,16 +183,23 @@ def test_ignored_rows_are_cropped_and_padded_back(engine, monkeypatch):
             track.masks,
         ]
 
-    engine.encode("cropped by hand", rgb[:-135])
-    expected = outputs("cropped by hand")
-    monkeypatch.setattr(engine, "ignore_bottom_px", 135)
-    engine.encode("cropped by the engine", rgb)
-    for ours, reference in zip(outputs("cropped by the engine"), expected, strict=True):
-        assert ours.shape[-2:] == (height, width) and not ours[..., -135:, :].any()
-        assert np.array_equal(ours[..., :-135, :], reference)
-    assert expected[0].any()
+    monkeypatch.setattr(engine, "ignore_artifact_rules", [])
+    engine.encode(f"cropped by hand {crop}", rgb[y1:y2, x1:x2].copy())
+    expected = outputs(f"cropped by hand {crop}", x1, y1)
+    monkeypatch.setattr(engine, "ignore_artifact_rules", rules)
+    engine.encode(f"cropped by the engine {crop}", rgb)
+    for ours, reference in zip(
+        outputs(f"cropped by the engine {crop}", 0, 0), expected, strict=True
+    ):
+        assert ours.shape[-2:] == (height, width)
+        outside = np.ones((height, width), bool)
+        outside[y1:y2, x1:x2] = False
+        assert not ours[..., outside].any()
+        assert np.array_equal(ours[..., y1:y2, x1:x2], reference)
+    assert expected[0].any() and expected[-1].any()
+    monkeypatch.setattr(engine, "ignore_artifact_rules", [EdgeBand("top", height)])
     with pytest.raises(ValueError, match="whole image"):
-        engine.encode("too short", rgb[:135])
+        engine.encode("all ignored", rgb)
 
 
 @needs_weights

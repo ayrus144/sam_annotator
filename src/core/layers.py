@@ -1,9 +1,9 @@
 """Per-class label masks.
 
 Each class has an ``H x W`` bool mask. Masks may overlap; an overlap is a
-conflict. The ignore strip (bottom rows) never holds label pixels and is 255 in
-the composed map. ``cleanup_rejects`` marks the pixels of cleanup suggestions
-the user rejected, so they are not suggested again.
+conflict. The ignored-artifact region (``core/ignore_artifact.py``) never holds
+label pixels and is 255 in the composed map. ``cleanup_rejects`` marks the pixels
+of cleanup suggestions the user rejected, so they are not suggested again.
 """
 
 from __future__ import annotations
@@ -28,15 +28,23 @@ class LabelLayers:
         height: Image height.
         width: Image width.
         class_ids: Ids of the classes to hold masks for.
-        strip_px: Height of the ignore strip at the bottom.
+        ignore_artifact: H x W bool mask of the ignored-artifact region; None =
+            nothing ignored.
     """
 
     def __init__(
-        self, height: int, width: int, class_ids: Iterable[int], strip_px: int
+        self,
+        height: int,
+        width: int,
+        class_ids: Iterable[int],
+        ignore_artifact: np.ndarray | None = None,
     ):
         self.height, self.width = height, width
-        self.strip_px = strip_px
-        self.strip = strip_mask(height, width, strip_px)
+        self.ignore_artifact = (
+            np.zeros((height, width), bool)
+            if ignore_artifact is None
+            else ignore_artifact
+        )
         self.masks: dict[int, np.ndarray] = {
             class_id: np.zeros((height, width), bool) for class_id in class_ids
         }
@@ -93,7 +101,7 @@ class LabelLayers:
                 higher class id instead of raising.
 
         Returns:
-            H x W uint8: 0 unlabelled, class ids, 255 in the ignore strip.
+            H x W uint8: 0 unlabelled, class ids, 255 in the ignored-artifact region.
 
         Raises:
             ConflictError: If masks overlap and ``allow_conflicts`` is False.
@@ -103,7 +111,7 @@ class LabelLayers:
         composed = np.zeros(self.shape, np.uint8)
         for class_id in sorted(self.masks):
             composed[self.masks[class_id]] = class_id
-        composed[self.strip] = IGNORE_VALUE
+        composed[self.ignore_artifact] = IGNORE_VALUE
         return composed
 
     def named_masks(self, names: dict[int, str]) -> dict[str, np.ndarray]:
@@ -121,8 +129,8 @@ class LabelLayers:
 
     # ------------------------------------------------------------------ edits
     def add(self, class_id: int, mask: np.ndarray) -> None:
-        """Union ``mask`` (minus the strip) into a class."""
-        self.masks[class_id] |= mask & ~self.strip
+        """Union ``mask`` (minus the ignored-artifact region) into a class."""
+        self.masks[class_id] |= mask & ~self.ignore_artifact
 
     def remove(self, class_id: int, mask: np.ndarray) -> None:
         """Remove ``mask`` from a class."""
@@ -156,11 +164,11 @@ class LabelLayers:
             if other_id != class_id:
                 mask[window] &= ~crop
         if class_id:
-            self.masks[class_id][window] |= crop & ~self.strip[window]
+            self.masks[class_id][window] |= crop & ~self.ignore_artifact[window]
 
     def replace(self, class_id: int, mask: np.ndarray) -> None:
-        """Set a class to exactly ``mask`` (minus the strip)."""
-        self.masks[class_id][:] = mask & ~self.strip
+        """Set a class to exactly ``mask`` (minus the ignored-artifact region)."""
+        self.masks[class_id][:] = mask & ~self.ignore_artifact
 
     # ------------------------------------------------------------------ persistence
     @classmethod
@@ -168,8 +176,7 @@ class LabelLayers:
         cls,
         named: dict[str, np.ndarray],
         ids: dict[str, int],
-        strip_px: int,
-        shape: tuple[int, int],
+        ignore_artifact: np.ndarray,
     ) -> LabelLayers:
         """Rebuild layers from saved masks keyed by name (``named_masks`` output).
 
@@ -178,8 +185,8 @@ class LabelLayers:
         Args:
             named: Saved masks; missing names stay empty.
             ids: Class id by name.
-            strip_px: Height of the ignore strip.
-            shape: Expected ``(height, width)``.
+            ignore_artifact: H x W bool ignore-artifact mask; also gives the
+                expected shape.
 
         Returns:
             The layers.
@@ -187,7 +194,8 @@ class LabelLayers:
         Raises:
             ValueError: If a saved mask has the wrong shape.
         """
-        layers = cls(shape[0], shape[1], ids.values(), strip_px)
+        shape = ignore_artifact.shape
+        layers = cls(shape[0], shape[1], ids.values(), ignore_artifact)
         for name, array in named.items():
             if array.shape != shape:
                 raise ValueError(f"mask {name} has shape {array.shape}, not {shape}")
@@ -196,20 +204,3 @@ class LabelLayers:
             elif name in ids:
                 layers.masks[ids[name]][:] = array
         return layers
-
-
-def strip_mask(height: int, width: int, strip_px: int) -> np.ndarray:
-    """Bool mask of the bottom ``strip_px`` rows.
-
-    Args:
-        height: Image height.
-        width: Image width.
-        strip_px: Strip height (0 for none).
-
-    Returns:
-        H x W bool mask.
-    """
-    mask = np.zeros((height, width), bool)
-    if strip_px > 0:
-        mask[max(0, height - strip_px) :, :] = True
-    return mask

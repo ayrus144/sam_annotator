@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import ExifTags, Image, ImageOps
+
+from .ignore_artifact import (
+    IgnoreArtifactRule,
+    IgnoreArtifactRuleError,
+    build_ignore_artifact_mask,
+)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
@@ -145,26 +152,31 @@ def image_size(path: Path) -> tuple[int, int]:
     return (width, height) if is_sideways else (height, width)
 
 
-def ignore_problem(path: Path, strip_px: int) -> str:
-    """Check that the ignore region leaves some of an image to label.
+def ignore_artifact_problem(path: Path, rules: Sequence[IgnoreArtifactRule]) -> str:
+    """Check that the ignore-artifact rules fit an image and leave some of it to label.
 
     Args:
         path: Image file.
-        strip_px: Height of the ignored bottom strip.
+        rules: The ignore-artifact rules.
 
     Returns:
-        A message for the user, or an empty string if there are rows left.
+        A message for the user, or an empty string if the image can be labelled.
 
     Raises:
         OSError: If the file cannot be read.
     """
-    height, _ = image_size(path)
-    if height > strip_px:
+    height, width = image_size(path)
+    try:
+        ignore_artifact = build_ignore_artifact_mask(rules, height, width)
+    except IgnoreArtifactRuleError as exc:
+        return f"{path.name} cannot be labelled: {exc}"
+    if not ignore_artifact.all():
         return ""
     return (
-        f"{path.name} cannot be labelled: it is {height} px high and the bottom "
-        f"{strip_px} px are ignored, so nothing is left.\n\n"
-        "The ignored height is ignore.bottom_strip_px in annotator.json."
+        f"{path.name} cannot be labelled: the ignored-artifact region covers all "
+        f"of it ({width} x {height} px).\n\n"
+        "The ignored-artifact region is set by the ignore_artifact rules in "
+        "annotator.json."
     )
 
 
